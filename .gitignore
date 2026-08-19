@@ -1,2 +1,11 @@
 /dist/
 /exoml/exoml.egg-info/
+/.idea/inspectionProfiles/profiles_settings.xml
+/.idea/.gitignore
+/.idea/deployment.xml
+/.idea/exoml.iml
+/.idea/misc.xml
+/.idea/modules.xml
+/.idea/sshConfigs.xml
+/.idea/vcs.xml
+/.idea/webServers.xml
