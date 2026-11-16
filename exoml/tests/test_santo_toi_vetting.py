@@ -1,0 +1,127 @@
+import numpy as np
+import pandas as pd
+
+from exoml.santo.santo_toi_vetting import boolean_regions, classify_regions, close_to_toi, event_window, score_extent, \
+    has_gaps, has_momentum_dump, local_transit_statistics, momentum_dump_times, select_fp_event, toi_transits_mask
+
+CADENCE = 120 / 86400
+
+
+def _tois(epoch_btjd, period, duration_hours):
+    return pd.DataFrame({'Epoch (BJD)': [epoch_btjd + 2457000], 'Period (days)': [period],
+                         'Duration (hours)': [duration_hours]})
+
+
+def test_boolean_regions_includes_edges():
+    assert boolean_regions([1, 1, 0, 0, 1, 0, 1, 1]) == [(0, 2), (4, 5), (6, 8)]
+    assert boolean_regions([0, 0]) == []
+
+
+def test_local_statistics_recover_depth_and_snr_on_a_sloped_baseline():
+    rng = np.random.default_rng(3)
+    time = np.arange(0, 3000) * CADENCE
+    sigma, depth = 1e-3, 2e-3
+    flux = (1 + 0.01 * (time - time.mean())) * (1 + rng.normal(0, sigma, len(time)))
+    start, end = 1500, 1560
+    flux[start:end] *= 1 - depth
+    stats = local_transit_statistics(time, flux, start, end)
+    assert abs((1 - stats['depth']) - depth) < 4e-4
+    assert abs(stats['std'] - sigma) < 1.5e-4
+    assert abs(stats['snr'] - depth / sigma * np.sqrt(60)) < 3
+    assert stats['n_in'] == 60
+    assert stats['t0'] == 0.5 * (time[start] + time[end - 1])
+
+
+def test_local_statistics_ignore_gap_cadences_and_report_nan_without_baseline():
+    time = np.arange(0, 200) * CADENCE
+    flux = np.ones(200)
+    flux[:158] = 0
+    flux[175:] = 0
+    stats = local_transit_statistics(time, flux, 160, 170, window_factor=1)
+    assert np.isnan(stats['snr'])
+
+
+def test_classify_regions_labels_tp_fn_and_untagged_fp():
+    rng = np.random.default_rng(4)
+    time = np.arange(0, 4000) * CADENCE
+    flux = 1 + rng.normal(0, 1e-3, len(time))
+    tags = np.ones(len(time))
+    tags[500:540] = 0.99
+    tags[2000:2040] = 0.99
+    scores = np.zeros(len(time))
+    scores[510:530] = 0.9  # detected tagged transit
+    scores[3000:3030] = 0.8  # untagged positive region
+    scores[1990:2005] = 0.7  # positive region overlapping the second tagged transit
+    rows = classify_regions('lc.csv', time, flux, tags, scores)
+    types = [row['type'] for row in rows]
+    assert types == ['tp', 'tp', 'fp']
+    scores[1990:2005] = 0
+    assert [row['type'] for row in classify_regions('lc.csv', time, flux, tags, scores)] == ['tp', 'fn', 'fp']
+    fp = rows[-1]
+    assert fp['duration_points'] == 30 and fp['max_score'] == 0.8
+    assert abs(fp['t0'] - 0.5 * (time[3000] + time[3029])) < 1e-12
+
+
+def test_toi_rules_use_the_toi_duration():
+    tois = _tois(10.0, 3.0, 6.0)
+    assert close_to_toi(13.2, tois)  # 0.2 d away from a transit, inside one duration (0.25 d)
+    assert not close_to_toi(13.3, tois)
+    assert close_to_toi(13.05, _tois(10.0, 3.0, 1.0))  # ephemeris tolerance dominates
+    time = np.arange(12.5, 13.5, CADENCE)
+    mask = toi_transits_mask(time, tois)
+    assert np.all(np.abs(time[mask] - 13.0) < 0.25) and np.all(np.abs(time[~mask] - 13.0) >= 0.25)
+
+
+def test_event_window_rejects_windows_outside_the_light_curve():
+    time = np.arange(0, 1000) * CADENCE
+    assert event_window(time, time[50], 30) is None
+    assert event_window(time, time[980], 30) is None
+    t0_index, min_index, max_index = event_window(time, time[500], 30)
+    assert (t0_index, min_index, max_index) == (500, 410, 591)
+
+
+def test_gaps_threshold_scales_with_cadence():
+    assert has_gaps(np.r_[0, 1500 / 86400], cadence_s=120)
+    assert not has_gaps(np.r_[0, 1100 / 86400], cadence_s=120)
+    assert not has_gaps(np.arange(0, 10) * 1800 / 86400, cadence_s=1800)
+    assert has_gaps(np.r_[0, 3 * 1800 / 86400], cadence_s=1800)
+
+
+def test_momentum_dumps_are_decoded_and_checked_in_the_window():
+    times = momentum_dump_times([1.0, 2.0, 3.0], [0, 32 | 1, np.nan])
+    np.testing.assert_array_equal(times, [2.0])
+    assert has_momentum_dump(1.5, 2.5, times)
+    assert not has_momentum_dump(2.1, 2.5, times)
+
+
+def test_select_fp_event_reasons():
+    time = np.arange(0, 3000) * CADENCE
+    tois = _tois(-100.0, 7.0, 2.0)
+    assert select_fp_event(time, time[1500], 30, 120, tois)[0] is None
+    assert select_fp_event(time, time[20], 30, 120, tois)[0] == 'window'
+    gapped = np.delete(time, np.arange(1450, 1470))
+    assert select_fp_event(gapped, time[1500], 30, 120, tois)[0] == 'gaps'
+    assert select_fp_event(time, time[1500], 30, 120, _tois(time[1500] + 0.05, 7.0, 1.0))[0] == 'toi'
+
+
+def test_score_extent_uses_the_low_threshold_region():
+    time = np.arange(0, 200) * CADENCE
+    scores = np.zeros(200)
+    scores[90:110] = 0.3
+    scores[98:102] = 0.8
+    center, duration = score_extent(time, scores, time[100], 10)
+    assert abs(center - 0.5 * (time[90] + time[109])) < 1e-12
+    assert abs(duration - 20 * CADENCE) < 1e-12
+    assert score_extent(time, scores, time[30], 10) is None
+    gapped = time.copy()
+    gapped[95:] += 1.0
+    assert abs(score_extent(gapped, scores, gapped[100], 10)[1] - 15 * CADENCE) < 1e-12
+
+
+def test_single_transit_tois_without_period_are_excluded_around_their_epoch():
+    tois = _tois(10.0, np.nan, 3.0)
+    assert close_to_toi(10.1, tois)
+    assert not close_to_toi(13.0, tois)
+    time = np.arange(9.0, 11.0, CADENCE)
+    mask = toi_transits_mask(time, tois)
+    assert np.all(np.abs(time[mask] - 10.0) < 0.125) and np.sum(mask) > 0
