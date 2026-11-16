@@ -1,0 +1,65 @@
+import numpy as np
+
+from exoml.santo.single_transits import CharacterizationOptions, KnownTransit, StarParameters, characterize_event
+from exoml.santo.single_transits.fit import box_fractions
+
+CADENCE_S = 120
+CADENCE = CADENCE_S / 86400
+FAST = CharacterizationOptions(null_positions=60, injections=30, period_samples=3000)
+
+
+def _light_curve(seed=0, days=20, sigma=1e-3):
+    rng = np.random.default_rng(seed)
+    time = 1500 + np.arange(0, days, CADENCE)
+    return time, 1 + 1e-3 * np.sin(2 * np.pi * time / 6) + rng.normal(0, sigma, len(time))
+
+
+def _scores(time, t0, duration):
+    """SANTO-like scores: the core above 0.5 and the ingress and egress between 0.2 and 0.5."""
+    scores = np.zeros(len(time))
+    scores[np.abs(time - t0) < duration / 2] = 0.3
+    scores[np.abs(time - t0) < duration / 6] = 0.8
+    return scores
+
+
+def test_characterize_event_measures_a_single_transit():
+    time, flux = _light_curve()
+    t0, duration, depth = 1510.0, 3 / 24, 5e-3
+    flux -= depth * box_fractions(time, [t0], [duration], CADENCE)[:, 0]
+    scores = _scores(time, t0, duration)
+    core_points = int(np.sum(scores >= 0.5))
+    characterized = characterize_event(time, flux, t0, core_points, CADENCE_S, scores=scores,
+                                       star=StarParameters(1.0, 1.0, 0.05, 0.05), options=FAST, seed=1)
+    result = characterized.result
+    assert result['status'] == 'candidate', result
+    assert result['guess_source'] == 'score>=0.2'
+    assert abs(result['duration_h'] - 3) < 3 * result['duration_err_h'] + 0.3
+    assert abs(result['depth_ppt'] - 5) < 3 * result['depth_err_ppt']
+    assert result['snr'] > 15 and result['p_value'] < 0.05
+    assert 5 < result['rp_earth'] < 10
+    # a 3 h transit around the Sun implies a period of days, but the other epochs of a 20-day light curve exclude most
+    assert result['f_excluded'] > 0.5 and result['period'] > 5
+    assert len(characterized.allowed_periods) > 0
+
+
+def test_characterize_event_rejects_known_transits_and_flags_missing_stars():
+    time, flux = _light_curve(seed=2)
+    known = [KnownTransit(epoch=1500.5, period=3.0, duration=2 / 24, name='TOI 1.01')]
+    result = characterize_event(time, flux, 1509.52, 20, CADENCE_S, known_transits=known, options=FAST).result
+    assert result['status'] == 'known_transit' and result['known_transit'] == 'TOI 1.01'
+    flux -= 5e-3 * box_fractions(time, [1510.8], [2 / 24], CADENCE)[:, 0]
+    result = characterize_event(time, flux, 1510.8, 20, CADENCE_S, known_transits=known, options=FAST, seed=3).result
+    assert result['status'] == 'candidate' and 'no_star' in result['flags']
+
+
+def test_characterize_event_rejects_dips_after_brightenings():
+    time, flux = _light_curve(seed=4)
+    duration = 2 / 24
+    flux += 8e-3 * box_fractions(time, [1510.0 - 1.5 * duration], [2 * duration], CADENCE)[:, 0]
+    flux -= 2e-3 * box_fractions(time, [1510.0], [duration], CADENCE)[:, 0]
+    result = characterize_event(time, flux, 1510.0, 20, CADENCE_S, options=FAST, seed=5).result
+    assert result['status'] == 'morphology' and 'bump_adjacent' in result['flags']
+    kept = characterize_event(time, flux, 1510.0, 20, CADENCE_S, seed=5,
+                              options=CharacterizationOptions(null_positions=60, injections=30,
+                                                              reject_morphology=False)).result
+    assert kept['status'] == 'candidate'

@@ -1,15 +1,20 @@
 import numpy as np
 import pandas as pd
 
-from exoml.santo.santo_toi_vetting import boolean_regions, classify_regions, close_to_toi, event_window, score_extent, \
-    has_gaps, has_momentum_dump, local_transit_statistics, momentum_dump_times, select_fp_event, toi_transits_mask
+from exoml.santo.single_transits.ephemerides import close_to_known_transit, known_transits_from_tois, \
+    known_transits_mask
+from exoml.santo.single_transits.regions import boolean_regions, classify_regions, detect_events, \
+    local_transit_statistics, score_extent
+from exoml.santo.single_transits.selection import event_window, has_gaps, has_momentum_dump, momentum_dump_times, \
+    select_event
 
 CADENCE = 120 / 86400
 
 
 def _tois(epoch_btjd, period, duration_hours):
-    return pd.DataFrame({'Epoch (BJD)': [epoch_btjd + 2457000], 'Period (days)': [period],
-                         'Duration (hours)': [duration_hours]})
+    """Known transits built from TOI catalog rows, which also tests the conversion."""
+    return known_transits_from_tois(pd.DataFrame({'Epoch (BJD)': [epoch_btjd + 2457000], 'Period (days)': [period],
+                                                  'Duration (hours)': [duration_hours], 'OI': ['TOI 1.01']}))
 
 
 def test_boolean_regions_includes_edges():
@@ -62,13 +67,13 @@ def test_classify_regions_labels_tp_fn_and_untagged_fp():
     assert abs(fp['t0'] - 0.5 * (time[3000] + time[3029])) < 1e-12
 
 
-def test_toi_rules_use_the_toi_duration():
+def test_known_transit_rules_use_the_transit_duration():
     tois = _tois(10.0, 3.0, 6.0)
-    assert close_to_toi(13.2, tois)  # 0.2 d away from a transit, inside one duration (0.25 d)
-    assert not close_to_toi(13.3, tois)
-    assert close_to_toi(13.05, _tois(10.0, 3.0, 1.0))  # ephemeris tolerance dominates
+    assert close_to_known_transit(13.2, tois) is not None  # 0.2 d away from a transit, inside one duration (0.25 d)
+    assert close_to_known_transit(13.3, tois) is None
+    assert close_to_known_transit(13.05, _tois(10.0, 3.0, 1.0)) is not None  # ephemeris tolerance dominates
     time = np.arange(12.5, 13.5, CADENCE)
-    mask = toi_transits_mask(time, tois)
+    mask = known_transits_mask(time, tois)
     assert np.all(np.abs(time[mask] - 13.0) < 0.25) and np.all(np.abs(time[~mask] - 13.0) >= 0.25)
 
 
@@ -94,14 +99,14 @@ def test_momentum_dumps_are_decoded_and_checked_in_the_window():
     assert not has_momentum_dump(2.1, 2.5, times)
 
 
-def test_select_fp_event_reasons():
+def test_select_event_reasons():
     time = np.arange(0, 3000) * CADENCE
     tois = _tois(-100.0, 7.0, 2.0)
-    assert select_fp_event(time, time[1500], 30, 120, tois)[0] is None
-    assert select_fp_event(time, time[20], 30, 120, tois)[0] == 'window'
+    assert select_event(time, time[1500], 30, 120, tois)[0] is None
+    assert select_event(time, time[20], 30, 120, tois)[0] == 'window'
     gapped = np.delete(time, np.arange(1450, 1470))
-    assert select_fp_event(gapped, time[1500], 30, 120, tois)[0] == 'gaps'
-    assert select_fp_event(time, time[1500], 30, 120, _tois(time[1500] + 0.05, 7.0, 1.0))[0] == 'toi'
+    assert select_event(gapped, time[1500], 30, 120, tois)[0] == 'gaps'
+    assert select_event(time, time[1500], 30, 120, _tois(time[1500] + 0.05, 7.0, 1.0))[0] == 'known_transit'
 
 
 def test_score_extent_uses_the_low_threshold_region():
@@ -120,8 +125,28 @@ def test_score_extent_uses_the_low_threshold_region():
 
 def test_single_transit_tois_without_period_are_excluded_around_their_epoch():
     tois = _tois(10.0, np.nan, 3.0)
-    assert close_to_toi(10.1, tois)
-    assert not close_to_toi(13.0, tois)
+    assert close_to_known_transit(10.1, tois) is not None
+    assert close_to_known_transit(13.0, tois) is None
     time = np.arange(9.0, 11.0, CADENCE)
-    mask = toi_transits_mask(time, tois)
+    mask = known_transits_mask(time, tois)
     assert np.all(np.abs(time[mask] - 10.0) < 0.125) and np.sum(mask) > 0
+
+
+def test_select_event_rejects_unmeasured_events_and_momentum_dumps():
+    time = np.arange(0, 3000) * CADENCE
+    assert select_event(time, time[1500], 30, 120, snr=np.nan)[0] == 'no_stats'
+    assert select_event(time, time[1500], 30, 120, dump_times=[time[1480]])[0] == 'momentum_dump'
+    assert select_event(time, time[1500], 30, 120, dump_times=[time[100]], snr=5.0)[0] is None
+
+
+def test_detect_events_finds_the_positive_regions():
+    rng = np.random.default_rng(6)
+    time = np.arange(0, 3000) * CADENCE
+    flux = 1 + rng.normal(0, 1e-3, len(time))
+    flux[1000:1030] -= 3e-3
+    scores = np.zeros(len(time))
+    scores[1005:1025] = 0.9
+    events = detect_events(time, flux, scores)
+    assert len(events) == 1
+    assert events[0]['duration_points'] == 20 and events[0]['max_score'] == 0.9
+    assert events[0]['snr'] > 5

@@ -1,0 +1,212 @@
+"""
+Characterization of one SANTO single-transit event: the stage after the selection rules.
+
+:func:`characterize_event` takes a light curve, the SANTO scores and the event found by
+``regions`` and returns its fitted parameters, significance, morphology checks, planet
+radius, allowed periods and a status. It knows nothing about catalogs or files: the TOI
+search launcher and SHERLOCK convert their own inputs to :class:`KnownTransit`,
+:class:`StarParameters` and arrays.
+"""
+from dataclasses import dataclass, field
+import zlib
+
+import numpy as np
+
+from exoml.santo.single_transits import fit as stfit
+from exoml.santo.single_transits.ephemerides import close_to_known_transit, known_transits_mask
+from exoml.santo.single_transits.regions import score_extent
+from exoml.santo.single_transits.selection import default_max_gap_s
+
+STATUSES = ('candidate', 'known_transit', 'roche', 'excluded_by_data', 'periodic', 'morphology',
+            'low_significance', 'fit_failed')
+
+
+@dataclass(frozen=True)
+class StarParameters:
+    """Stellar radius and mass (solar units) with their 1-sigma errors (0 when unknown)."""
+    radius: float
+    mass: float
+    radius_err: float = 0.0
+    mass_err: float = 0.0
+
+    def is_valid(self):
+        return bool(np.isfinite(self.radius) and np.isfinite(self.mass) and self.radius > 0 and self.mass > 0)
+
+
+@dataclass
+class CharacterizationOptions:
+    """
+    Settings of :func:`characterize_event`.
+
+    Attributes
+    ----------
+    extent_threshold : float
+        Score threshold of the region used as initial duration and mid-time.
+    min_max_duration_days : float
+        Minimum value of the longest duration of the fit grid.
+    known_transit_tolerance_days : float
+        Events closer than ``max(tolerance, duration)`` to a known transit get
+        ``status = 'known_transit'``.
+    null_positions, injections, period_samples : int
+        Sizes of the null search, the injection-recovery test and the period sampling.
+    b_max : float
+        Maximum impact parameter of the period sampling.
+    reject_morphology : bool
+        Events flagged ``bump_adjacent`` get ``status = 'morphology'``.
+    min_snr_red, max_expected_false : float or None
+        Optional significance cuts (``status = 'low_significance'``).
+    exposure_s : float or None
+        Exposure time; the cadence when ``None``.
+    """
+    extent_threshold: float = 0.2
+    min_max_duration_days: float = 0.0
+    known_transit_tolerance_days: float = 0.1
+    null_positions: int = 300
+    injections: int = 100
+    period_samples: int = 20000
+    b_max: float = 0.9
+    reject_morphology: bool = True
+    min_snr_red: float = None
+    max_expected_false: float = None
+    exposure_s: float = None
+
+
+@dataclass
+class CharacterizedEvent:
+    """Output of :func:`characterize_event`: the result row plus the arrays used to plot it."""
+    result: dict
+    fit: dict = None
+    periods: np.ndarray = field(default_factory=lambda: np.array([]))
+    allowed_periods: np.ndarray = field(default_factory=lambda: np.array([]))
+
+
+def event_seed(*keys):
+    """Deterministic random seed from the event identifiers."""
+    return zlib.crc32('_'.join(str(key) for key in keys).encode())
+
+
+def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, star=None, known_transits=(),
+                       other_event_times=(), options=None, seed=None):
+    """
+    Characterizes one single-transit event.
+
+    Parameters
+    ----------
+    time, flux : numpy.ndarray
+        Light curve (BTJD, normalized flux) including the known transits, which are masked
+        here.
+    t0 : float
+        Event time given by ``regions`` (center of the region above the detection threshold).
+    duration_points : int
+        Length of that region in cadences.
+    cadence_s : float
+        Cadence in seconds.
+    scores : numpy.ndarray, optional
+        SANTO scores per cadence of ``time``; used for the initial duration and mid-time.
+    star : StarParameters, optional
+        Needed for the planet radius and the periods.
+    known_transits : iterable of KnownTransit
+        Known signals of the target.
+    other_event_times : iterable of float
+        Times of other events of the light curve, kept away from the null and injection
+        positions.
+    options : CharacterizationOptions, optional
+    seed : int, optional
+        Random seed (see :func:`event_seed`).
+
+    Returns
+    -------
+    CharacterizedEvent
+        ``result`` holds ``status`` (one of :data:`STATUSES`), ``flags`` and the measured
+        values: ``t0``, ``duration_h``, ``depth_ppt`` with errors, ``snr``, ``beta``,
+        ``snr_red``, ``p_value``, ``expected_false``, the morphology metrics, ``rp_earth``,
+        the period fractions (``f_roche``, ``f_excluded``, ``f_repeat``, ``f_single``) and
+        the summary of the allowed periods.
+    """
+    options = options or CharacterizationOptions()
+    rng = np.random.default_rng(seed)
+    time = np.asarray(time, dtype=float)
+    flux = np.asarray(flux, dtype=float)
+    cadence_days = cadence_s / 86400
+    exposure_days = (options.exposure_s if options.exposure_s is not None else cadence_s) / 86400
+    max_gap_days = default_max_gap_s(cadence_s) / 86400
+    known_transits = list(known_transits)
+    result = {'t0_santo': t0, 'status': 'candidate', 'flags': ''}
+    known = close_to_known_transit(t0, known_transits, options.known_transit_tolerance_days)
+    if known is not None:
+        result.update({'status': 'known_transit', 'known_transit': known.name})
+        return CharacterizedEvent(result)
+    t0_guess, duration_guess = t0, duration_points * cadence_days
+    result['guess_source'] = 'santo_region'
+    if scores is not None and len(scores) == len(time):
+        extent = score_extent(time, scores, t0, int(duration_points), threshold=options.extent_threshold)
+        if extent is not None and extent[1] >= duration_guess:
+            t0_guess, duration_guess = extent
+            result['guess_source'] = f'score>={options.extent_threshold}'
+    result.update({'t0_guess': t0_guess, 'duration_guess_h': duration_guess * 24})
+    keep = ~known_transits_mask(time, known_transits) & np.isfinite(flux) & (flux > 1e-7)
+    time, flux = time[keep], flux[keep]
+    fit = stfit.fit_event(time, flux, t0_guess, duration_guess, exposure_days, cadence_days,
+                          min_max_duration=options.min_max_duration_days)
+    if fit is None:
+        result['status'] = 'fit_failed'
+        return CharacterizedEvent(result)
+    null = stfit.null_distribution(time, flux, fit, exposure_days, cadence_days, max_gap_days,
+                                   n_positions=options.null_positions, excluded_times=other_event_times, rng=rng)
+    significance = stfit.false_alarm_statistics(fit['snr'], null, len(time) * cadence_days, duration_guess)
+    beta = significance['beta'] if np.isfinite(significance['beta']) else 1.0
+    errors = stfit.injection_recovery(time, flux, fit, exposure_days, cadence_days, max_gap_days,
+                                      n_injections=options.injections, excluded_times=other_event_times, rng=rng)
+    if errors['n_injections'] > 0:
+        fit.update({'t0_err': errors['t0_err'], 'duration_err': errors['duration_err'],
+                    'depth_err': errors['depth_err']})
+    else:
+        fit['depth_err'] = fit['depth_err'] * beta
+    depth_err_white = fit['search']['depth_err'][fit['search']['best']]
+    result.update({'t0': fit['t0'], 't0_err': fit['t0_err'], 'duration_h': fit['duration'] * 24,
+                   'duration_err_h': fit['duration_err'] * 24, 'depth_ppt': fit['depth'] * 1e3,
+                   'depth_err_ppt': fit['depth_err'] * 1e3, 'depth_bias': errors['depth_bias'],
+                   'n_injections': errors['n_injections'], 'snr': fit['snr'], 'beta': beta,
+                   'snr_red': fit['snr'] / beta, 'p_value': significance['p_value'],
+                   'expected_false': significance['expected_false'], 'n_null': significance['n_null']})
+    alternatives = stfit.alternative_models(time, flux, fit, exposure_days, cadence_days, beta=beta)
+    result.update(alternatives)
+    morphology = stfit.morphology_flags(alternatives)
+    flags = (['grid_edge'] if fit['grid_edge'] else []) + morphology
+    periods, allowed = np.array([]), np.array([])
+    if star is not None and star.is_valid():
+        radius_err = np.nan_to_num(star.radius_err)
+        mass_err = np.nan_to_num(star.mass_err)
+        rp = star.radius * np.sqrt(fit['depth']) * stfit.R_SUN / stfit.R_EARTH
+        rp_err = rp * np.sqrt((radius_err / star.radius) ** 2 + (fit['depth_err'] / (2 * fit['depth'])) ** 2)
+        periods = stfit.sample_periods(fit['duration'], fit['duration_err'], fit['depth'], star.radius, radius_err,
+                                       star.mass, mass_err, b_max=options.b_max, n_samples=options.period_samples,
+                                       rng=rng)
+        roche = stfit.roche_period(star.mass, star.radius)
+        physical = periods >= roche
+        labels = np.full(len(periods), 'roche', dtype=object)
+        if np.any(physical):
+            epochs = stfit.epoch_grid_fits(time, flux, fit['duration'], exposure_days, cadence_days, fit['half_width'])
+            labels[physical] = stfit.classify_periods(periods[physical], fit['t0'], fit['depth'], depth_err_white,
+                                                      epochs, beta=beta)
+        allowed = periods[labels == 'single']
+        fractions = {f"f_{label}": float(np.mean(labels == label)) for label in ('roche', 'excluded', 'repeat', 'single')}
+        result.update({'star_radius': star.radius, 'star_radius_err': radius_err, 'star_mass': star.mass,
+                       'star_mass_err': mass_err, 'rp_earth': rp, 'rp_err_earth': rp_err, 'period_roche': roche,
+                       **fractions, **stfit.period_summary(allowed)})
+        if not np.any(physical):
+            result['status'] = 'roche'
+        elif len(allowed) == 0:
+            result['status'] = 'periodic' if fractions['f_repeat'] > 0 else 'excluded_by_data'
+        if fractions['f_repeat'] >= 0.01:
+            flags.append('possible_repeat')
+    else:
+        flags.append('no_star')
+    if result['status'] == 'candidate' and options.reject_morphology and morphology:
+        result['status'] = 'morphology'
+    if result['status'] == 'candidate' and (
+            (options.min_snr_red is not None and result['snr_red'] < options.min_snr_red)
+            or (options.max_expected_false is not None and result['expected_false'] > options.max_expected_false)):
+        result['status'] = 'low_significance'
+    result['flags'] = ';'.join(flags)
+    return CharacterizedEvent(result, fit, periods, allowed)

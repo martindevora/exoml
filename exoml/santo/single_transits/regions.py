@@ -1,23 +1,10 @@
 """
-Statistics and selection rules of the SANTO (MORIARTY) search over TESS Objects of Interest.
-
-The search runs in two stages:
-
-1. ``predict``: SANTO scores every cadence of light curves whose known TOI transits are
-   tagged. :func:`classify_regions` labels every tagged transit as true positive (TP) or
-   false negative (FN) and every positive region that does not touch a tagged transit as
-   false positive (FP), with local depth and S/N estimates.
-2. ``vet``: the FPs are the candidates for new single transits. :func:`select_fp_event`
-   rejects those that are close to a known TOI transit, near data gaps or whose window
-   falls outside the light curve, and :func:`has_momentum_dump` those close to momentum
-   dumps. The survivors get vetting sheets for visual inspection.
-
-Nothing here depends on WATSON or on the network, so the rules can be unit tested.
+SANTO score regions: detection of events in a light curve, local depth and S/N, TP/FN/FP
+classification of light curves with tagged transits and the transit extent from the scores.
 """
 import numpy as np
 
 STATS_COLUMNS = ['target_file', 'type', 'depth', 'std', 'snr', 't0', 'duration_points', 'max_score']
-MOMENTUM_DUMP_QUALITY_FLAG = 2 ** 5
 
 
 def boolean_regions(mask):
@@ -124,122 +111,34 @@ def classify_regions(target_file, time, flux, tags, scores, threshold=0.5, zero_
     return rows
 
 
-def nearest_epoch_offset(ts, t0, period):
+def detect_events(time, flux, scores, threshold=0.5, exclude_mask=None, zero_epsilon=1e-7, window_factor=3):
     """
-    Signed time difference between ``ts`` and the closest epoch ``t0 + n * period``.
-
-    Single-transit TOIs have no period (NaN or 0): the offset is then ``ts - t0``.
-    """
-    ts = np.asarray(ts, dtype=float)
-    if not np.isfinite(period) or period <= 0:
-        return ts - t0
-    n = np.rint((ts - t0) / period)
-    return ts - (t0 + n * period)
-
-
-def toi_transits_mask(time, tois, epoch_offset=2457000):
-    """
-    Cadences within one TOI duration of any TOI transit (window of two durations).
+    Events of an untagged light curve: the regions of consecutive cadences with
+    ``score >= threshold``, with their local statistics.
 
     Parameters
     ----------
-    time : numpy.ndarray
-        Time values in BTJD.
-    tois : pandas.DataFrame
-        TOIs with ``Period (days)``, ``Epoch (BJD)`` and ``Duration (hours)`` columns.
-    """
-    mask = np.zeros(len(time), dtype=bool)
-    for _, toi in tois.iterrows():
-        offset = nearest_epoch_offset(time, toi['Epoch (BJD)'] - epoch_offset, toi['Period (days)'])
-        mask |= np.abs(offset) < toi['Duration (hours)'] / 24
-    return mask
-
-
-def close_to_toi(t0, tois, tolerance_days=0.1, epoch_offset=2457000):
-    """
-    Whether ``t0`` is closer than ``max(tolerance_days, TOI duration)`` to a TOI transit.
-
-    The TOI duration term makes the rule consistent with :func:`toi_transits_mask`, which
-    removes one TOI duration around each transit: events inside the removed cadences are
-    always rejected, while ``tolerance_days`` protects against ephemeris drifts.
-    """
-    for _, toi in tois.iterrows():
-        offset = nearest_epoch_offset(t0, toi['Epoch (BJD)'] - epoch_offset, toi['Period (days)'])
-        if np.abs(offset) < max(tolerance_days, toi['Duration (hours)'] / 24):
-            return True
-    return False
-
-
-def event_window(time, t0, duration_points, half_window_factor=3):
-    """
-    Index bounds of the window of ``half_window_factor`` event durations at each side.
+    time, flux, scores : numpy.ndarray
+        Light curve and SANTO scores per cadence.
+    threshold : float
+        Detection threshold.
+    exclude_mask : numpy.ndarray, optional
+        Cadences not used for the baselines (e.g. known transits).
 
     Returns
     -------
-    tuple
-        ``(t0_index, min_index, max_index)`` with ``max_index`` excluded, or ``None`` when
-        the window does not fit inside the light curve.
+    list of dict
+        ``t0``, ``duration_points``, ``max_score``, ``depth``, ``std`` and ``snr`` per event
+        (``depth`` is the relative in-transit flux, see :func:`local_transit_statistics`).
     """
-    t0_index = int(np.abs(np.asarray(time) - t0).argmin())
-    half_window_points = int(duration_points * half_window_factor)
-    min_index = t0_index - half_window_points
-    max_index = t0_index + half_window_points + 1
-    if min_index < 0 or max_index > len(time):
-        return None
-    return t0_index, min_index, max_index
-
-
-def has_gaps(window_time, cadence_s, max_gap_s=None):
-    """
-    Whether any time step inside the window exceeds ``max_gap_s``.
-
-    By default ``max_gap_s = max(1200, 2 * cadence_s)``: up to 20 minutes of missing data
-    are tolerated at short cadences and one missing cadence at long cadences.
-    """
-    max_gap_s = max(1200.0, 2.0 * cadence_s) if max_gap_s is None else max_gap_s
-    window_time = np.sort(np.asarray(window_time))
-    return len(window_time) > 1 and np.max(np.diff(window_time)) * 86400 > max_gap_s
-
-
-def momentum_dump_times(lc_data_time, lc_data_quality):
-    """
-    Times flagged with the momentum dump quality bit.
-    """
-    quality = np.nan_to_num(np.asarray(lc_data_quality, dtype=float)).astype(int)
-    return np.asarray(lc_data_time)[np.bitwise_and(quality, MOMENTUM_DUMP_QUALITY_FLAG) >= 1]
-
-
-def has_momentum_dump(window_start, window_end, dump_times):
-    """
-    Whether any momentum dump falls inside ``[window_start, window_end]``.
-    """
-    dump_times = np.asarray(dump_times)
-    return bool(np.any((dump_times >= window_start) & (dump_times <= window_end)))
-
-
-def select_fp_event(time, t0, duration_points, cadence_s, tois, toi_tolerance_days=0.1, half_window_factor=3,
-                    max_gap_s=None):
-    """
-    Applies the rules of the vetting stage that do not need the pixel data.
-
-    ``time`` must be the light curve with the TOI transits already removed (see
-    :func:`toi_transits_mask`).
-
-    Returns
-    -------
-    tuple
-        ``(reason, window)``: ``reason`` is ``None`` when the event is kept or one of
-        ``'toi'``, ``'window'`` and ``'gaps'``; ``window`` is the :func:`event_window` result.
-    """
-    if close_to_toi(t0, tois, toi_tolerance_days):
-        return 'toi', None
-    window = event_window(time, t0, duration_points, half_window_factor)
-    if window is None:
-        return 'window', None
-    _, min_index, max_index = window
-    if has_gaps(time[min_index:max_index], cadence_s, max_gap_s):
-        return 'gaps', window
-    return None, window
+    scores = np.asarray(scores, dtype=float)
+    events = []
+    for start, end in boolean_regions(scores >= threshold):
+        stats = local_transit_statistics(time, flux, start, end, window_factor=window_factor,
+                                         exclude_mask=exclude_mask, zero_epsilon=zero_epsilon)
+        events.append({'t0': stats['t0'], 'duration_points': end - start, 'max_score': float(np.max(scores[start:end])),
+                       'depth': stats['depth'], 'std': stats['std'], 'snr': stats['snr']})
+    return events
 
 
 def score_extent(time, scores, t0, search_points, threshold=0.2, max_gap_days=None):

@@ -135,7 +135,7 @@ def fit_event(time, flux, t0_guess, duration_guess, exposure_days, cadence_days,
     Grid fit of one event around the SANTO estimates.
 
     ``duration_guess`` should be the extent of the low-score region around the event (see
-    ``santo_toi_vetting.score_extent``), because the region above the detection threshold
+    ``regions.score_extent``), because the region above the detection threshold
     covers only the transit core. The duration grid goes from ``max(duration_range[0] * duration_guess, 3 cadences)`` to
     ``max(duration_range[1] * duration_guess, min_max_duration)`` (log-spaced). Mid-times
     span ``t0_guess +- max(duration_guess, cadence) / 2`` with the cadence as step. The

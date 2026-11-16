@@ -1,6 +1,6 @@
 import numpy as np
 
-from exoml.santo.santo_single_transit_fit import box_fractions, classify_periods, epoch_grid_fits, injection_recovery, \
+from exoml.santo.single_transits.fit import box_fractions, classify_periods, epoch_grid_fits, injection_recovery, \
     false_alarm_statistics, fit_event, null_distribution, roche_period, sample_periods, G, M_SUN, R_SUN, \
     alternative_models, morphology_flags
 

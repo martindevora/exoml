@@ -36,7 +36,7 @@ from exoml.ml.model.base_model import HyperParams
 from exoml.santo.santo_folded_predict_generator import SantoFoldedPredictGenerator
 from exoml.santo.santo_generator import SantoGenerator
 from exoml.santo.santo_predict_generator import SantoPredictGenerator, load_prediction_file
-from exoml.santo.santo_toi_vetting import STATS_COLUMNS, classify_regions
+from exoml.santo.single_transits.regions import STATS_COLUMNS, classify_regions
 
 
 def weighted_binary_crossentropy_param(weight=1):

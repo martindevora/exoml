@@ -1,0 +1,27 @@
+"""
+Reusable SANTO (MORIARTY) single-transit search pieces, independent of catalogs, files and
+WATSON, shared by the TOI search launcher and SHERLOCK:
+
+* ``regions``: events and local statistics from the SANTO scores.
+* ``ephemerides``: known transits (TOIs, SHERLOCK candidates) to mask and exclude.
+* ``selection``: rules applied before the characterization.
+* ``fit``: box fit, significance, errors, periods and morphology checks.
+* ``characterization``: :func:`characterize_event`, the whole characterization of one event.
+* ``plots``: event and characterization figures.
+
+Typical use on one light curve::
+
+    events = detect_events(time, flux, scores, exclude_mask=known_transits_mask(time, known))
+    for event in events:
+        reason, _ = select_event(time_without_known, event['t0'], event['duration_points'], cadence_s,
+                                 known, dump_times, event['snr'])
+        if reason is None:
+            characterized = characterize_event(time, flux, event['t0'], event['duration_points'], cadence_s,
+                                               scores, star, known)
+"""
+from exoml.santo.single_transits.characterization import CharacterizationOptions, CharacterizedEvent, \
+    StarParameters, characterize_event, event_seed
+from exoml.santo.single_transits.ephemerides import KnownTransit, close_to_known_transit, known_transits_from_tois, \
+    known_transits_mask
+from exoml.santo.single_transits.regions import STATS_COLUMNS, classify_regions, detect_events, score_extent
+from exoml.santo.single_transits.selection import momentum_dump_times, select_event
