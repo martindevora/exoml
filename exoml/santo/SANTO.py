@@ -35,7 +35,8 @@ from exoml.ml.log.with_logging import WithLogging
 from exoml.ml.model.base_model import HyperParams
 from exoml.santo.santo_folded_predict_generator import SantoFoldedPredictGenerator
 from exoml.santo.santo_generator import SantoGenerator
-from exoml.santo.santo_predict_generator import SantoPredictGenerator
+from exoml.santo.santo_predict_generator import SantoPredictGenerator, load_prediction_file
+from exoml.santo.santo_toi_vetting import STATS_COLUMNS, classify_regions
 
 
 def weighted_binary_crossentropy_param(weight=1):
@@ -247,106 +248,55 @@ class SANTO(WithLogging):
 
     def predict(self, lcs_dir: str, target_files: list, model_dir: str, batch_size: int = 1024, input_size: int = 2500,
                 zero_epsilon: float = 1e-7, plot=False, plot_positives=False, tagged_data: bool = False,
-                target_name: str = "", threshold=0.5, smooth=False, sherlock=False):
+                target_name: str = "", threshold=0.5, smooth=False, sherlock=False, fill_gaps=True,
+                min_gap_days=0.25):
+        """
+        Computes the SANTO in-transit score of every cadence of the given light curves.
+
+        One window of ``input_size`` cadences is predicted per cadence and the score of each
+        cadence is the triangular-weighted mean of the window outputs covering it.
+
+        Parameters
+        ----------
+        fill_gaps : bool
+            Represent the long gaps as zero flux cadences over a regular grid, as in the
+            training set. Disable it to reproduce the behaviour of exoml <= 1.4.0.
+        min_gap_days : float
+            Minimum gap duration to be filled when ``fill_gaps`` is enabled.
+
+        Returns
+        -------
+        files_predictions : dict
+            Score per cadence for each target file, with the same length as the file.
+        files_predictions_spectra : dict
+            Autocorrelation lags and spectrum of the scores for each target file.
+        stats_df : pandas.DataFrame
+            Detection statistics when ``tagged_data`` is enabled.
+        """
         self.load_model(model_dir)
-        half_window = input_size // 2
         generator = SantoPredictGenerator(lcs_dir, target_files, input_size=input_size, step_size=1,
                                           batch_size=batch_size, zero_epsilon=zero_epsilon, smooth=smooth,
-                                          sherlock=sherlock)
-        predictions = self.model.predict(generator)
-        left = np.linspace(0.1, 1.0, input_size // 2, endpoint=False)
-        right = np.linspace(1.0, 0.1, input_size // 2)
-        triangle_weights = np.concatenate([left, right])
-        current_index = 0
+                                          sherlock=sherlock, fill_gaps=fill_gaps, min_gap_days=min_gap_days)
+        filled_predictions = self.predict_generator_windows(generator, input_size)
         files_predictions = {}
         files_predictions_spectra = {}
-        stats_df = pd.DataFrame(
-            columns=['target_file', 'type', 'depth', 'std', 'snr', 't0', 'duration_points', 'max_score'])
-        for target_file in target_files:
-            file_content = pd.read_csv(lcs_dir + '/' + target_file, sep=',', header=None).values
-            flux_key = 1
-            time_key = 0
-            tags_key = 2
-            if sherlock:
-                file_content = file_content[1:]
-                file_content = np.transpose(file_content)
-            if file_content.shape[0] > 40:
-                file_content = file_content[1:]
-                file_content = np.transpose(file_content)
-                time_key = 1
-                flux_key = 2
-                tags_key = 3
-            file_content = np.vectorize(clean_to_float)(file_content)
-            file_predictions = predictions[current_index:current_index + file_content.shape[1]]
-            N = file_predictions.shape[0]
-            final_preds = np.zeros(N)
-            weight_sums = np.zeros(N)
-            for i in range(N):
-                j_start = max(0, i - half_window)
-                j_end = min(N, i + half_window)
-                # corresponding columns in the prediction matrix
-                js = np.arange(j_start, j_end)
-                ks = half_window - (js - i)
-                # Remove invalid ks (outside [0, 2499])
-                valid_mask = (ks >= 0) & (ks < input_size)
-                js = js[valid_mask]
-                ks = ks[valid_mask]
-                pred_values = predictions[js, ks]
-                weights = triangle_weights[half_window - (js - i)]
-                final_preds[i] = np.sum(pred_values * weights)
-                weight_sums[i] = np.sum(weights)
-            final_preds /= weight_sums
-            files_predictions[target_file] = final_preds
+        stats_rows = []
+        for file_number, target_file in enumerate(target_files):
+            file_content, time_key, flux_key, tags_key = load_prediction_file(lcs_dir + '/' + target_file, sherlock)
+            files_predictions[target_file] = \
+                filled_predictions[file_number][generator.files[file_number]["original_indexes"]]
+            N = files_predictions[target_file].shape[0]
             if tagged_data:
-                is_dip = (file_content[tags_key][0:N] < 1) & (file_content[tags_key][0:N] > zero_epsilon)
-                diff = np.diff(is_dip.astype(int))
-                transit_starts = np.where(diff == 1)[0] + 1
-                transit_ends = np.where(diff == -1)[0] + 1
-                if is_dip[0]:
-                    transit_starts = np.insert(transit_starts, 0, 0)
-                if is_dip[-1]:
-                    transit_ends = np.append(transit_ends, len(is_dip))
-                is_positive = files_predictions[target_file] >= threshold
-                diff = np.diff(is_positive.astype(int))
-                positive_starts = np.where(diff == 1)[0] + 1
-                positive_ends = np.where(diff == -1)[0] + 1
-                if is_positive[0]:
-                    positive_starts = np.insert(positive_starts, 0, 0)
-                if is_positive[-1]:
-                    positive_ends = np.append(positive_ends, len(is_dip))
-                std = np.nanstd(file_content[flux_key][0:N])
-                for start, end in zip(transit_starts, transit_ends):
-                    region_preds = files_predictions[target_file][start:end]
-                    t0 = np.nanmedian(file_content[time_key][start:end][len(region_preds) // 2])
-                    depth = np.nanmedian(file_content[flux_key][start:end][len(region_preds) // 2])
-                    snr = (1 - depth) / std * np.sqrt(len(region_preds))
-                    if np.any(region_preds > threshold):
-                        target_stats = {'target_file': [target_file], 'type': ['tp'], 'depth': [depth], 'std': [std],
-                                        'snr': [snr], 't0': [t0], 'duration_points': [end - start],
-                                        'max_score': [np.max(region_preds)]}
-                    else:
-                        target_stats = {'target_file': [target_file], 'type': ['fn'], 'depth': [depth], 'std': [std],
-                                        'snr': [snr], 't0': [t0], 'duration_points': [end - start],
-                                        'max_score': [np.max(region_preds)]}
-                    stats_df = pd.concat([stats_df, pd.DataFrame.from_dict(target_stats)], ignore_index=True)
-                for start, end in zip(positive_starts, positive_ends):
-                    region_model = file_content[tags_key][start:end]
-                    region_preds = files_predictions[target_file][start:end]
-                    t0 = np.nanmedian(file_content[time_key][start:end][len(region_model) // 2])
-                    depth = np.nanmedian(file_content[flux_key][start:end][len(region_model) // 2])
-                    snr = (1 - depth) / std * np.sqrt(len(region_model))
-                    if not np.any((region_model < 1) & (region_model > zero_epsilon)):
-                        target_stats = {'target_file': [target_file], 'type': ['fp'], 'depth': [depth], 'std': [std],
-                                        'snr': [snr], 't0': [t0], 'duration_points': [end - start],
-                                        'max_score': [np.max(region_preds)]}
-                        stats_df = pd.concat([stats_df, pd.DataFrame.from_dict(target_stats)], ignore_index=True)
-                target_stats_df = stats_df.loc[stats_df['target_file'] == target_file]
-                target_tps = target_stats_df.loc[target_stats_df['type'] == 'tp', 'type'].count()
-                target_fps = target_stats_df.loc[target_stats_df['type'] == 'fp', 'type'].count()
-                target_fns = target_stats_df.loc[target_stats_df['type'] == 'fn', 'type'].count()
-                logging.info(f"Target {target_file} stats: precision={target_tps / (target_tps + target_fps)}, "
-                             f"recall={target_tps / (target_tps + target_fns)}, tps={target_tps}, "
-                             f"fps={target_fps}, fns={target_fns}")
+                target_rows = classify_regions(target_file, file_content[time_key][0:N], file_content[flux_key][0:N],
+                                               file_content[tags_key][0:N], files_predictions[target_file],
+                                               threshold=threshold, zero_epsilon=zero_epsilon)
+                stats_rows = stats_rows + target_rows
+                counts = {region_type: sum(1 for row in target_rows if row['type'] == region_type)
+                          for region_type in ('tp', 'fp', 'fn')}
+                precision = counts['tp'] / (counts['tp'] + counts['fp']) if counts['tp'] + counts['fp'] > 0 else np.nan
+                recall = counts['tp'] / (counts['tp'] + counts['fn']) if counts['tp'] + counts['fn'] > 0 else np.nan
+                logging.info(f"Target {target_file} stats: precision={precision}, recall={recall}, "
+                             f"tps={counts['tp']}, fps={counts['fp']}, fns={counts['fn']}")
             # LOMB SCARGLE POWER COMPUTATION
             # ls = LombScargle(file_content[time_key][0:N], files_predictions[target_file])
             # frequencies = np.linspace(1 / ((file_content[time_key][N - 1] - file_content[time_key][0]) * 2 / 3), 1 / 0.1, N)
@@ -379,8 +329,58 @@ class SANTO(WithLogging):
                 plt.clf()
                 plt.close()
             files_predictions_spectra[target_file] = (power_x, files_predictions_spectra[target_file])
-            current_index = current_index + len(file_content)
+        stats_df = pd.DataFrame(stats_rows, columns=STATS_COLUMNS)
         return files_predictions, files_predictions_spectra, stats_df
+
+    @staticmethod
+    def window_weights(input_size):
+        left = np.linspace(0.1, 1.0, input_size // 2, endpoint=False)
+        right = np.linspace(1.0, 0.1, input_size // 2)
+        return np.concatenate([left, right])
+
+    @staticmethod
+    def accumulate_window_predictions(window_predictions, row_start, half_window, weights, scores, weight_sums):
+        """
+        Adds the outputs of consecutive windows to the per-cadence weighted sums.
+
+        The window of row ``j`` is centered at cadence ``j``, so its output position ``k``
+        corresponds to cadence ``j - half_window + k``. Positions ``1 .. input_size - 1`` are
+        used, as in exoml <= 1.4.0.
+        """
+        rows = len(scores)
+        input_size = window_predictions.shape[1]
+        for item_index, window_prediction in enumerate(window_predictions):
+            first_cadence = row_start + item_index - half_window
+            k_start = max(1, -first_cadence)
+            k_end = min(input_size, rows - first_cadence)
+            if k_start >= k_end:
+                continue
+            cadences = slice(first_cadence + k_start, first_cadence + k_end)
+            scores[cadences] += window_prediction[k_start:k_end] * weights[k_start:k_end]
+            weight_sums[cadences] += weights[k_start:k_end]
+
+    def predict_generator_windows(self, generator, input_size):
+        """
+        Predicts all the windows of a SantoPredictGenerator, one batch at a time.
+
+        Returns
+        -------
+        list of numpy.ndarray
+            Score per cadence of the gap-filled light curve of each generator file.
+        """
+        half_window = input_size // 2
+        weights = self.window_weights(input_size)
+        scores = [np.zeros(len(file["time"])) for file in generator.files]
+        weight_sums = [np.zeros(len(file["time"])) for file in generator.files]
+        for batch_index in range(len(generator)):
+            (fluxes, cadences), _ = generator[batch_index]
+            batch_info = generator.generator_info_df.iloc[batch_index]
+            file_number = int(batch_info["file_number"])
+            window_predictions = np.asarray(self.model.predict_on_batch([fluxes, cadences]))
+            self.accumulate_window_predictions(window_predictions, int(batch_info["row_start"]), half_window,
+                                               weights, scores[file_number], weight_sums[file_number])
+        return [file_scores / np.where(file_weight_sums > 0, file_weight_sums, 1)
+                for file_scores, file_weight_sums in zip(scores, weight_sums)]
 
     def predict_folded(self, time: list, flux: list, model_dir: str, batch_size: int = 1024, input_size: int = 2500,
                        zero_epsilon: float = 1e-7, plot_positives=False, tagged_data: bool = False,
