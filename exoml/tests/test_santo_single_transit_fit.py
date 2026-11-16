@@ -1,0 +1,108 @@
+import numpy as np
+
+from exoml.santo.santo_single_transit_fit import box_fractions, classify_periods, epoch_grid_fits, injection_recovery, \
+    false_alarm_statistics, fit_event, null_distribution, roche_period, sample_periods, G, M_SUN, R_SUN, \
+    alternative_models, morphology_flags
+
+CADENCE = 120 / 86400
+
+
+def _light_curve(depth, transit_times, duration, sigma=1e-3, days=20, seed=0, red=0.0):
+    rng = np.random.default_rng(seed)
+    time = np.arange(0, days, CADENCE)
+    flux = 1 + 2e-3 * np.sin(2 * np.pi * time / 7) + rng.normal(0, sigma, len(time))
+    if red > 0:
+        flux += np.convolve(rng.normal(0, red, len(time)), np.ones(30) / np.sqrt(30), mode='same')
+    for transit_time in transit_times:
+        flux -= depth * box_fractions(time, [transit_time], [duration], CADENCE)[:, 0]
+    return time, flux
+
+
+def test_box_fractions_integrate_the_exposure():
+    fractions = box_fractions(np.array([0.0, 0.5, 1.0, 2.0]), [1.0], [1.0], 1.0)[:, 0]
+    np.testing.assert_allclose(fractions, [0.0, 0.5, 1.0, 0.0])
+    np.testing.assert_allclose(box_fractions(np.array([0.0, 0.4, 0.6]), [0.0], [1.0], 0)[:, 0], [1, 1, 0])
+
+
+def test_fit_event_recovers_the_injected_transit():
+    duration, depth = 3 / 24, 3e-3
+    time, flux = _light_curve(depth, [10.0], duration)
+    fit = fit_event(time, flux, 10.0 + 0.3 * duration, 0.7 * duration, CADENCE, CADENCE)
+    assert abs(fit['t0'] - 10.0) < max(3 * fit['t0_err'], CADENCE)
+    assert abs(fit['duration'] - duration) < max(3 * fit['duration_err'], 0.1 * duration)
+    assert abs(fit['depth'] - depth) < 3 * fit['depth_err']
+    # the joint polynomial baseline absorbs part of the box signal: the S/N is somewhat below the
+    # white-noise ideal depth / sigma * sqrt(n_in) for the fitted depth
+    ideal_snr = fit['depth'] / fit['sigma'] * np.sqrt(fit['in_cadences'])
+    assert 0.8 * ideal_snr < fit['snr'] <= ideal_snr
+    assert not fit['grid_edge']
+
+
+def test_null_distribution_measures_significance_and_red_noise():
+    duration = 2 / 24
+    time, flux = _light_curve(2e-3, [10.0], duration)
+    fit = fit_event(time, flux, 10.0, duration, CADENCE, CADENCE)
+    null = null_distribution(time, flux, fit, CADENCE, CADENCE, 1200 / 86400, n_positions=150, rng=1)
+    stats = false_alarm_statistics(fit['snr'], null, 20, duration)
+    assert null['n_positions'] == 150
+    assert stats['p_value'] < 0.02
+    assert 1.0 <= stats['beta'] < 1.3
+    red_time, red_flux = _light_curve(2e-3, [10.0], duration, sigma=5e-4, red=1.5e-3, seed=2)
+    red_fit = fit_event(red_time, red_flux, 10.0, duration, CADENCE, CADENCE)
+    red_null = null_distribution(red_time, red_flux, red_fit, CADENCE, CADENCE, 1200 / 86400, n_positions=150,
+                                 rng=1)
+    assert false_alarm_statistics(red_fit['snr'], red_null, 20, duration)['beta'] > 1.5
+
+
+def test_sample_periods_matches_the_earth_and_roche_limit():
+    earth_duration = 13.0 / 24
+    periods = sample_periods(earth_duration, 0, 8.4e-5, 1.0, 0, 1.0, 0, b_max=1e-6, n_samples=100, rng=0)
+    assert abs(np.median(periods) - 365) / 365 < 0.05
+    wider = sample_periods(earth_duration, 0, 8.4e-5, 1.0, 0, 1.0, 0, b_max=0.9, n_samples=20000, rng=0)
+    assert np.median(wider) > np.median(periods)
+    a = 2.44 * R_SUN * ((M_SUN / (4 / 3 * np.pi * R_SUN ** 3)) / 5500) ** (1 / 3)
+    assert abs(roche_period(1, 1) - 2 * np.pi * np.sqrt(a ** 3 / (G * M_SUN)) / 86400) < 1e-9
+
+
+def test_classify_periods_uses_the_other_epochs():
+    duration, depth = 2 / 24, 4e-3
+    time, flux = _light_curve(depth, [5.0, 10.0], duration, days=12)
+    keep = (time < 7.5) | (time > 8.5)
+    time, flux = time[keep], flux[keep]
+    epochs = epoch_grid_fits(time, flux, duration, CADENCE, CADENCE, 6 * duration)
+    labels = classify_periods(np.array([5.0, 3.0, 3.0 + 1 / 3, 40.0]), 10.0, depth, 2.5e-4, epochs)
+    # P=5: the other transit at 5.0; P=3: epoch 7.0 shows nothing; P=3.33: epochs fall on the gap
+    # or beyond the data (6.67 is covered and flat, so it is excluded too); P=40: no other epoch.
+    assert list(labels) == ['repeat', 'excluded', 'excluded', 'single']
+    gap_only = classify_periods(np.array([2.0]), 10.0, depth, 2.5e-4,
+                                epoch_grid_fits(time[time > 7], flux[time > 7], duration, CADENCE, CADENCE,
+                                                6 * duration))
+    assert list(gap_only) == ['single']  # its only epoch in range (8.0) falls on the gap
+
+
+def test_injection_recovery_gives_realistic_errors():
+    duration, depth = 1 / 24, 2.5e-3
+    time, flux = _light_curve(depth, [10.0], duration, sigma=2e-3, seed=5)
+    fit = fit_event(time, flux, 10.0, duration, CADENCE, CADENCE)
+    errors = injection_recovery(time, flux, fit, CADENCE, CADENCE, 1200 / 86400, n_injections=120, rng=3)
+    analytic_depth_err = fit['search']['depth_err'][fit['search']['best']]
+    assert errors['n_injections'] == 120
+    assert 0.7 < errors['depth_err'] / analytic_depth_err < 1.6
+    assert errors['duration_err'] > 0.05 * fit['duration']
+    assert abs(errors['depth_bias']) < 0.3
+
+
+def test_alternative_models_tell_transits_from_steps_and_bump_dips():
+    duration = 2 / 24
+    time, flux = _light_curve(4e-3, [10.0], duration, sigma=1e-3, seed=7)
+    fit = fit_event(time, flux, 10.0, duration, CADENCE, CADENCE)
+    assert morphology_flags(alternative_models(time, flux, fit, CADENCE, CADENCE)) == []
+    stepped = _light_curve(0, [], duration, sigma=1e-3, seed=8)[1]
+    stepped[time > 10.0 - duration / 2] -= 4e-3
+    step_fit = fit_event(time, stepped, 10.0, duration, CADENCE, CADENCE)
+    assert alternative_models(time, stepped, step_fit, CADENCE, CADENCE)['step_ssr_ratio'] <= 1
+    bumped = _light_curve(0, [], duration, sigma=1e-3, seed=9)[1]
+    bumped += 4e-3 * box_fractions(time, [10.0 - 1.5 * duration], [2 * duration], CADENCE)[:, 0]
+    bumped -= 2e-3 * box_fractions(time, [10.0], [duration], CADENCE)[:, 0]
+    bump_fit = fit_event(time, bumped, 10.0, duration, CADENCE, CADENCE)
+    assert 'bump_adjacent' in morphology_flags(alternative_models(time, bumped, bump_fit, CADENCE, CADENCE))

@@ -1,0 +1,528 @@
+"""
+Stage 3 of the SANTO (MORIARTY) TOI search: quantitative characterization of the vetted
+single-transit events.
+
+For every event:
+
+1. :func:`search_boxes` fits jointly a box transit (integrated over the exposure time) and
+   a polynomial baseline in a window around the event, over a grid of mid-times and
+   durations (:func:`fit_event`). The best fit gives ``t0``, duration, depth and
+   the white-noise S/N; the chi-square profiles give their uncertainties.
+2. :func:`null_distribution` repeats the same search at random positions of the same light
+   curve, which gives the empirical probability of reaching the event S/N by chance
+   (``p_value``), the expected number of such false alarms in the light curve and the
+   red-noise factor ``beta`` (scatter of the S/N at fixed positions, 1 for white noise).
+   :func:`injection_recovery` injects the best-fit box at random positions and refits it:
+   the scatter of the recovered values gives the uncertainties. Chi-square profiles are not
+   used for them because the box chi-square is step-like in duration and mid-time (a
+   cadence enters or leaves the box), so ``delta chi2 = 1`` collapses to one grid point.
+3. :func:`sample_periods` draws the circular-orbit periods compatible with the duration
+   for uniform impact parameters and the stellar radius and mass uncertainties, and
+   :func:`classify_periods` checks every sampled period against the data: if another
+   epoch falls on observed data without a compatible transit, the period is excluded; if
+   it shows a compatible transit, the event may be periodic.
+
+The box duration lies between T23 and T14, so using it as T14 slightly underestimates the
+periods.
+"""
+import numpy as np
+
+G = 6.67430e-11
+M_SUN = 1.98847e30
+R_SUN = 6.957e8
+R_EARTH = 6.371e6
+SECONDS_PER_DAY = 86400.0
+
+
+def box_fractions(time, t0s, durations, exposure_days):
+    """
+    Fraction of each exposure that falls inside each box.
+
+    Parameters
+    ----------
+    time : numpy.ndarray
+        Mid-exposure times, shape ``(n,)``.
+    t0s, durations : numpy.ndarray
+        Box mid-times and durations, shape ``(g,)``.
+    exposure_days : float
+        Exposure time. When 0 the box is sampled at the mid-exposure times.
+
+    Returns
+    -------
+    numpy.ndarray
+        Matrix of shape ``(n, g)`` with values in ``[0, 1]``.
+    """
+    time = np.asarray(time, dtype=float)[:, None]
+    t0s = np.atleast_1d(np.asarray(t0s, dtype=float))[None, :]
+    durations = np.atleast_1d(np.asarray(durations, dtype=float))[None, :]
+    if exposure_days <= 0:
+        return (np.abs(time - t0s) < durations / 2).astype(float)
+    overlap = np.minimum(time + exposure_days / 2, t0s + durations / 2) - \
+        np.maximum(time - exposure_days / 2, t0s - durations / 2)
+    return np.clip(overlap / exposure_days, 0, 1)
+
+
+def _robust_std(values):
+    values = np.asarray(values, dtype=float)
+    return 1.4826 * np.median(np.abs(values - np.median(values))) if len(values) > 0 else np.nan
+
+
+def search_boxes(time, flux, t_ref, half_width, t0s, durations, exposure_days, degree=2, min_in_cadences=3):
+    """
+    Least-squares fit of ``baseline polynomial + depth * box`` for every ``(t0, duration)``.
+
+    Only the cadences within ``half_width`` of ``t_ref`` are used, so all the boxes share
+    the same data and their chi-square values are comparable. The flux is normalized by
+    its median in the window, so depths are relative.
+
+    Returns
+    -------
+    dict or None
+        ``depth``, ``ssr`` and ``in_cadences`` per box, the index ``best`` of the deepest
+        least-squares solution with positive depth, the white-noise scatter ``sigma`` of
+        its residuals and the per-box ``depth_err`` and ``snr``. ``None`` when the window
+        has not enough data.
+    """
+    time = np.asarray(time, dtype=float)
+    flux = np.asarray(flux, dtype=float)
+    window = np.abs(time - t_ref) <= half_width
+    tw, fw = time[window], flux[window]
+    if len(tw) < degree + 5:
+        return None
+    fw = fw / np.median(fw)
+    basis = np.vander((tw - t_ref) / half_width, degree + 1)
+    q, _ = np.linalg.qr(basis)
+    boxes = box_fractions(tw, t0s, durations, exposure_days)
+    boxes_perp = boxes - q @ (q.T @ boxes)
+    flux_perp = fw - q @ (q.T @ fw)
+    numerator = boxes_perp.T @ flux_perp
+    denominator = np.sum(boxes_perp ** 2, axis=0)
+    in_cadences = np.sum(boxes, axis=0)
+    valid = (denominator > 1e-12) & (in_cadences >= min_in_cadences)
+    coefficients = np.where(valid, numerator / np.where(valid, denominator, 1), 0)
+    ssr = np.where(valid, flux_perp @ flux_perp - coefficients * numerator, np.inf)
+    depth = -coefficients
+    candidates = valid & (depth > 0)
+    if not np.any(candidates):
+        return None
+    best = int(np.argmin(np.where(candidates, ssr, np.inf)))
+    residuals = flux_perp - coefficients[best] * boxes_perp[:, best]
+    sigma = _robust_std(residuals)
+    depth_err = np.where(valid, sigma / np.sqrt(np.where(valid, denominator, 1)), np.inf)
+    return {'depth': depth, 'depth_err': depth_err, 'snr': np.where(valid, depth / depth_err, -np.inf),
+            'ssr': ssr, 'in_cadences': in_cadences, 'valid': valid, 'best': best, 'sigma': sigma,
+            'n_window': len(tw), 'window_time': tw, 'window_flux': fw,
+            'model': fw - residuals}
+
+
+def profile_interval(values, chi2, threshold):
+    """
+    Half width of the region where the profiled chi-square is within ``threshold`` of its
+    minimum, and whether that region touches the grid edges.
+    """
+    values = np.asarray(values, dtype=float)
+    chi2 = np.asarray(chi2, dtype=float)
+    inside = chi2 - np.nanmin(chi2) <= threshold
+    step = np.min(np.diff(np.unique(values))) if len(np.unique(values)) > 1 else 0
+    half_width = max((values[inside].max() - values[inside].min()) / 2, step / 2)
+    at_edge = bool(inside[0] or inside[-1])
+    return half_width, at_edge
+
+
+def fit_event(time, flux, t0_guess, duration_guess, exposure_days, cadence_days, duration_range=(0.5, 3),
+              min_max_duration=0.0, n_durations=25, baseline_factor=1.7, degree=2, beta=1.0, max_extensions=3):
+    """
+    Grid fit of one event around the SANTO estimates.
+
+    ``duration_guess`` should be the extent of the low-score region around the event (see
+    ``santo_toi_vetting.score_extent``), because the region above the detection threshold
+    covers only the transit core. The duration grid goes from ``max(duration_range[0] * duration_guess, 3 cadences)`` to
+    ``max(duration_range[1] * duration_guess, min_max_duration)`` (log-spaced). Mid-times
+    span ``t0_guess +- max(duration_guess, cadence) / 2`` with the cadence as step. The
+    window keeps ``baseline_factor`` times the longest duration of baseline at each side.
+    When the best duration is the longest one, the longest duration is doubled and the fit
+    repeated, up to ``max_extensions`` times.
+
+    Returns
+    -------
+    dict or None
+        Best ``t0``, ``duration``, ``depth`` with chi-square profile uncertainties
+        (threshold ``beta ** 2``; see :func:`injection_recovery` for realistic ones),
+        white-noise ``snr``, ``grid_edge`` (best value at the limit of the grid), the grid
+        definition and the search.
+    """
+    t0_span = max(duration_guess, cadence_days)
+    min_duration = max(duration_range[0] * duration_guess, 3 * cadence_days)
+    max_duration = max(duration_range[1] * duration_guess, min_max_duration, 2 * min_duration)
+    for extension in range(max_extensions + 1):
+        fit = _fit_event_grid(time, flux, t0_guess, t0_span, cadence_days, min_duration, max_duration, n_durations,
+                              baseline_factor, exposure_days, degree, beta)
+        if fit is None or fit['durations'][-1] != fit['duration'] or extension == max_extensions:
+            return fit
+        max_duration = 2 * max_duration
+
+
+def _fit_event_grid(time, flux, t0_guess, t0_span, cadence_days, min_duration, max_duration, n_durations,
+                    baseline_factor, exposure_days, degree, beta):
+    t0_offsets = np.arange(-t0_span / 2, t0_span / 2 + cadence_days / 2, cadence_days)
+    durations = np.geomspace(min_duration, max_duration, n_durations)
+    grid_t0, grid_duration = np.meshgrid(t0_guess + t0_offsets, durations, indexing='ij')
+    half_width = max_duration / 2 + t0_span / 2 + baseline_factor * max_duration
+    search = search_boxes(time, flux, t0_guess, half_width, grid_t0.ravel(), grid_duration.ravel(),
+                          exposure_days, degree)
+    if search is None:
+        return None
+    best = search['best']
+    chi2 = (search['ssr'] / search['sigma'] ** 2).reshape(grid_t0.shape)
+    t0_err, _ = profile_interval(grid_t0[:, 0], np.min(chi2, axis=1), beta ** 2)
+    duration_err, _ = profile_interval(np.log(durations), np.min(chi2, axis=0), beta ** 2)
+    best_t0_index, best_duration_index = np.unravel_index(best, grid_t0.shape)
+    grid_edge = best_t0_index in (0, grid_t0.shape[0] - 1) or best_duration_index in (0, len(durations) - 1)
+    duration = grid_duration.ravel()[best]
+    return {'t0': grid_t0.ravel()[best], 't0_err': t0_err, 'duration': duration,
+            'duration_err': duration * (np.exp(duration_err) - 1), 'depth': search['depth'][best],
+            'depth_err': search['depth_err'][best] * beta, 'snr': search['snr'][best],
+            'in_cadences': search['in_cadences'][best], 'sigma': search['sigma'], 'grid_edge': bool(grid_edge),
+            't0_offsets': t0_offsets, 'durations': durations, 'half_width': half_width, 'search': search}
+
+
+def window_is_usable(time, center, half_width, cadence_days, max_gap_days, min_coverage=0.8):
+    """
+    Whether the window has at least ``min_coverage`` of the expected cadences and no gap
+    longer than ``max_gap_days``.
+    """
+    window_time = time[np.abs(time - center) <= half_width]
+    if len(window_time) < min_coverage * 2 * half_width / cadence_days:
+        return False
+    return len(window_time) < 2 or np.max(np.diff(window_time)) <= max_gap_days
+
+
+def random_positions(time, half_width, cadence_days, max_gap_days, n_positions, excluded_times=(), rng=None):
+    """
+    Random window centers of usable data that stay ``2 * half_width`` away from every time in
+    ``excluded_times`` (the event itself and other detections).
+    """
+    rng = np.random.default_rng(rng)
+    forbidden = np.asarray(excluded_times, dtype=float)
+    candidates = time[(time - time.min() > half_width) & (time.max() - time > half_width)]
+    if len(forbidden) > 0:
+        candidates = candidates[np.all(np.abs(candidates[:, None] - forbidden[None, :]) > 2 * half_width, axis=1)]
+    candidates = candidates.copy()
+    rng.shuffle(candidates)
+    positions = []
+    for center in candidates:
+        if len(positions) >= n_positions:
+            break
+        if window_is_usable(time, center, half_width, cadence_days, max_gap_days):
+            positions.append(center)
+    return np.array(positions)
+
+
+def _grid(fit):
+    grid_t0, grid_duration = np.meshgrid(fit['t0_offsets'], fit['durations'], indexing='ij')
+    return grid_t0.ravel(), grid_duration.ravel()
+
+
+def null_distribution(time, flux, fit, exposure_days, cadence_days, max_gap_days, n_positions=300, degree=2,
+                      excluded_times=(), rng=None):
+    """
+    Searches at random positions of the light curve with the same grid as the event.
+
+    Returns
+    -------
+    dict
+        ``snr_max`` (best S/N of each local search, comparable with the event S/N),
+        ``snr_fixed`` (S/N of the event duration at the window center, whose robust
+        scatter is the red-noise factor ``beta``), and ``n_positions``.
+    """
+    offsets, durations = _grid(fit)
+    central_index = int(np.argmin(np.abs(fit['t0_offsets']))) * len(fit['durations']) + \
+        int(np.argmin(np.abs(fit['durations'] - fit['duration'])))
+    positions = random_positions(time, fit['half_width'], cadence_days, max_gap_days, n_positions,
+                                 np.concatenate([[fit['t0']], np.asarray(excluded_times, dtype=float)]), rng)
+    snr_max, snr_fixed = [], []
+    for center in positions:
+        search = search_boxes(time, flux, center, fit['half_width'], center + offsets, durations, exposure_days,
+                              degree)
+        snr_max.append(search['snr'][search['best']] if search is not None else 0.0)
+        snr_fixed.append(search['snr'][central_index] if search is not None else 0.0)
+    return {'snr_max': np.array(snr_max), 'snr_fixed': np.array(snr_fixed), 'n_positions': len(positions)}
+
+
+def injection_recovery(time, flux, fit, exposure_days, cadence_days, max_gap_days, n_injections=100, degree=2,
+                       excluded_times=(), rng=None):
+    """
+    Empirical uncertainties: the best-fit box is injected at random positions of the same
+    light curve and recovered with the same grid search.
+
+    The scatter of the recovered values includes the real (white and red) noise of the star,
+    the grid resolution and the box degeneracies that a chi-square profile misses.
+
+    Returns
+    -------
+    dict
+        ``t0_err``, ``duration_err`` and ``depth_err`` (robust standard deviations of the
+        recovered minus injected values), ``depth_bias`` (median relative depth error) and
+        ``n_injections``.
+    """
+    offsets, durations = _grid(fit)
+    positions = random_positions(time, fit['half_width'], cadence_days, max_gap_days, n_injections,
+                                 np.concatenate([[fit['t0']], np.asarray(excluded_times, dtype=float)]), rng)
+    recovered = []
+    for center in positions:
+        window = np.abs(time - center) <= fit['half_width']
+        injected = flux.copy()
+        injected[window] = flux[window] * (1 - fit['depth'] * box_fractions(time[window], [center], [fit['duration']],
+                                                                          exposure_days)[:, 0])
+        search = search_boxes(time, injected, center, fit['half_width'], center + offsets, durations,
+                              exposure_days, degree)
+        if search is None:
+            continue
+        best = search['best']
+        recovered.append((offsets[best], np.log(durations[best] / fit['duration']), search['depth'][best]))
+    if len(recovered) == 0:
+        return {'t0_err': np.nan, 'duration_err': np.nan, 'depth_err': np.nan, 'depth_bias': np.nan,
+                'n_injections': 0}
+    recovered = np.array(recovered)
+    log_duration_err = _robust_std(recovered[:, 1])
+    return {'t0_err': max(_robust_std(recovered[:, 0]), cadence_days / 2),
+            'duration_err': fit['duration'] * (np.exp(log_duration_err) - 1),
+            'depth_err': _robust_std(recovered[:, 2]),
+            'depth_bias': np.median(recovered[:, 2]) / fit['depth'] - 1,
+            'n_injections': len(recovered)}
+
+
+def false_alarm_statistics(event_snr, null, usable_days, duration_guess):
+    """
+    Empirical significance of the event from its null distribution.
+
+    ``p_value = (1 + #(snr_max >= event_snr)) / (1 + n)`` is the probability that one local
+    search on this light curve reaches the event S/N by chance, and ``expected_false`` that
+    probability times the number of independent local searches in the usable data
+    (``usable_days / duration_guess``). ``beta`` is the robust scatter of ``snr_fixed``,
+    floored at 1.
+    """
+    n = null['n_positions']
+    if n == 0:
+        return {'p_value': np.nan, 'expected_false': np.nan, 'beta': np.nan, 'n_null': 0}
+    p_value = (1 + np.sum(null['snr_max'] >= event_snr)) / (1 + n)
+    beta = max(1.0, _robust_std(null['snr_fixed']))
+    return {'p_value': p_value, 'expected_false': p_value * usable_days / duration_guess, 'beta': beta, 'n_null': n}
+
+
+def roche_period(star_mass, star_radius, planet_density=5500.0):
+    """
+    Orbital period in days at the fluid Roche limit ``a = 2.44 R* (rho* / rho_p)^(1/3)``.
+    """
+    mass = star_mass * M_SUN
+    radius = star_radius * R_SUN
+    star_density = mass / (4 / 3 * np.pi * radius ** 3)
+    a = 2.44 * radius * (star_density / planet_density) ** (1 / 3)
+    return 2 * np.pi * np.sqrt(a ** 3 / (G * mass)) / SECONDS_PER_DAY
+
+
+def sample_periods(duration, duration_err, depth, star_radius, star_radius_err, star_mass, star_mass_err,
+                   b_max=0.9, n_samples=20000, rng=None):
+    """
+    Circular-orbit periods compatible with the transit duration.
+
+    Uses ``T14 = P / pi * R* / a * sqrt((1 + k)^2 - b^2)`` with Kepler's third law, a
+    uniform impact parameter in ``[0, b_max]`` (isotropic orbits), ``k = sqrt(depth)`` and
+    Gaussian duration, stellar radius and stellar mass (truncated to positive values).
+
+    Returns
+    -------
+    numpy.ndarray
+        Periods in days.
+    """
+    rng = np.random.default_rng(rng)
+
+    def positive_normal(mean, std):
+        values = rng.normal(mean, std if np.isfinite(std) and std > 0 else 0, n_samples)
+        while np.any(values <= 0):
+            bad = values <= 0
+            values[bad] = rng.normal(mean, std, np.sum(bad))
+        return values
+
+    durations = positive_normal(duration, duration_err) * SECONDS_PER_DAY
+    radii = positive_normal(star_radius, star_radius_err) * R_SUN
+    masses = positive_normal(star_mass, star_mass_err) * M_SUN
+    b = rng.uniform(0, b_max, n_samples)
+    k = np.sqrt(max(depth, 0))
+    chord = np.sqrt((1 + k) ** 2 - b ** 2)
+    period_third = np.pi * durations / (radii * chord * (4 * np.pi ** 2 / (G * masses)) ** (1 / 3))
+    return period_third ** 3 / SECONDS_PER_DAY
+
+
+def epoch_grid_fits(time, flux, duration, exposure_days, cadence_days, half_width, step=None, degree=2,
+                    min_in_coverage=0.5, min_window_coverage=0.75):
+    """
+    Fixed-duration box fits on a regular grid of mid-times covering the light curve.
+
+    An epoch is covered when at least ``min_in_coverage`` of its in-transit cadences and
+    ``min_window_coverage`` of its window cadences are present, so epochs at the light curve
+    edges or next to gaps without enough baseline are not used.
+
+    Returns
+    -------
+    dict
+        ``times``, ``covered``, ``depth`` and ``depth_err`` (white noise) per grid time.
+    """
+    step = duration / 8 if step is None else step
+    times = np.arange(time.min(), time.max() + step, step)
+    covered = np.zeros(len(times), dtype=bool)
+    depths = np.full(len(times), np.nan)
+    depth_errs = np.full(len(times), np.nan)
+    expected_in = duration / cadence_days
+    expected_window = 2 * half_width / cadence_days
+    for index, epoch in enumerate(times):
+        in_window = np.abs(time - epoch) <= half_width
+        n_in = np.sum(np.abs(time[in_window] - epoch) < duration / 2)
+        if n_in < min_in_coverage * expected_in or np.sum(in_window) < min_window_coverage * expected_window:
+            continue
+        search = search_boxes(time, flux, epoch, half_width, [epoch], [duration], exposure_days, degree,
+                              min_in_cadences=1)
+        if search is None:
+            # no positive-depth solution: the epoch is covered and shows no dip
+            covered[index] = True
+            depths[index] = 0.0
+            window = np.abs(time - epoch) <= half_width
+            depth_errs[index] = _robust_std(flux[window] / np.median(flux[window])) / np.sqrt(max(n_in, 1))
+            continue
+        covered[index] = True
+        depths[index] = search['depth'][0]
+        depth_errs[index] = search['depth_err'][0]
+    return {'times': times, 'covered': covered, 'depth': depths, 'depth_err': depth_errs, 'step': step}
+
+
+def classify_periods(periods, t0, depth, depth_err, epochs, beta=1.0, n_sigma=3.0):
+    """
+    Classifies each period by what the data show at its other epochs (``t0 + n P``, n != 0).
+
+    An epoch is *inconsistent* when it is covered and its depth is more than ``n_sigma``
+    combined errors (inflated by ``beta``) below the event depth, and *repeating* when it
+    is covered, consistent with the event depth and detected at ``n_sigma``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Labels per period: ``'excluded'`` (some inconsistent epoch), ``'repeat'`` (some
+        repeating epoch and none inconsistent) or ``'single'`` (no informative epoch).
+    """
+    periods = np.asarray(periods, dtype=float)
+    times = epochs['times']
+    excluded = np.zeros(len(periods), dtype=bool)
+    repeat = np.zeros(len(periods), dtype=bool)
+    max_epochs = int(np.ceil((times[-1] - times[0]) / np.min(periods))) + 1
+    for n in range(-max_epochs, max_epochs + 1):
+        if n == 0:
+            continue
+        epoch_times = t0 + n * periods
+        inside = (epoch_times >= times[0]) & (epoch_times <= times[-1])
+        if not np.any(inside):
+            continue
+        indexes = np.clip(np.rint((epoch_times[inside] - times[0]) / epochs['step']).astype(int), 0, len(times) - 1)
+        covered = epochs['covered'][indexes]
+        other_depth = epochs['depth'][indexes]
+        combined = beta * np.sqrt(depth_err ** 2 + epochs['depth_err'][indexes] ** 2)
+        inconsistent = covered & (depth - other_depth > n_sigma * combined)
+        repeating = covered & ~inconsistent & (other_depth > n_sigma * beta * epochs['depth_err'][indexes])
+        excluded[np.where(inside)[0][inconsistent]] = True
+        repeat[np.where(inside)[0][repeating]] = True
+    labels = np.full(len(periods), 'single', dtype=object)
+    labels[repeat] = 'repeat'
+    labels[excluded] = 'excluded'
+    return labels
+
+
+def period_summary(periods):
+    """
+    Median and 2.5, 16, 84 and 97.5 percentiles, NaN when there are no periods.
+    """
+    if len(periods) == 0:
+        return {key: np.nan for key in ('period', 'period_p2.5', 'period_p16', 'period_p84', 'period_p97.5')}
+    p2, p16, p50, p84, p97 = np.percentile(periods, [2.5, 16, 50, 84, 97.5])
+    return {'period': p50, 'period_p2.5': p2, 'period_p16': p16, 'period_p84': p84, 'period_p97.5': p97}
+
+
+def alternative_models(time, flux, fit, exposure_days, cadence_days, degree=2, beta=1.0,
+                       bump_widths=(0.5, 1.0, 2.0), bump_gaps=(0.0, 0.5, 1.0)):
+    """
+    Compares the box transit with two non-transit explanations of a dip.
+
+    * **Step**: baseline polynomial plus a single flux jump (either sign) at any time within
+      one duration of the event. A transit goes down and comes back; when a single jump
+      explains the window at least as well as the box (``step_ssr_ratio <= 1``), the dip is
+      a long decrease of the baseline.
+    * **Adjacent bump**: the box plus a brightening box of 0.5, 1 or 2 durations placed right
+      before or after the event (gaps of 0, 0.5 and 1 duration). A significant brightening
+      next to the dip, or a transit depth that drops when the brightening is modelled,
+      means the dip is the decrease that follows (or precedes) an increase.
+
+    Returns
+    -------
+    dict
+        ``step_ssr_ratio`` (best step SSR over box SSR), ``bump_snr`` (significance of the
+        most significant brightening, errors inflated by ``beta``), ``bump_ratio`` (its
+        amplitude over the transit depth), ``bump_side`` (``'before'`` or ``'after'``) and
+        ``depth_ratio_with_bump`` (transit depth with the brightening over without it).
+    """
+    t0, duration, half_width = fit['t0'], fit['duration'], fit['half_width']
+    window = np.abs(time - t0) <= half_width
+    tw, fw = time[window], flux[window] / np.median(flux[window])
+    q, _ = np.linalg.qr(np.vander((tw - t0) / half_width, degree + 1))
+
+    def perpendicular(matrix):
+        return matrix - q @ (q.T @ matrix)
+
+    flux_perp = perpendicular(fw)
+    box_perp = perpendicular(box_fractions(tw, [t0], [duration], exposure_days)[:, 0])
+    box_norm = box_perp @ box_perp
+    box_coefficient = (box_perp @ flux_perp) / box_norm
+    ssr_box = flux_perp @ flux_perp - box_coefficient * (box_perp @ flux_perp)
+    depth = -box_coefficient
+    step_times = t0 + np.arange(-duration, duration + cadence_days / 2, cadence_days)
+    steps_perp = perpendicular((tw[:, None] > step_times[None, :]).astype(float))
+    steps_norm = np.sum(steps_perp ** 2, axis=0)
+    valid = steps_norm > 1e-12
+    steps_projection = steps_perp.T @ flux_perp
+    ssr_steps = flux_perp @ flux_perp - np.where(valid, steps_projection ** 2 / np.where(valid, steps_norm, 1), 0)
+    result = {'step_ssr_ratio': float(np.min(ssr_steps[valid]) / ssr_box) if np.any(valid) else np.nan,
+              'bump_snr': 0.0, 'bump_ratio': 0.0, 'bump_side': '', 'depth_ratio_with_bump': 1.0}
+    sigma = fit['sigma'] * beta
+    for width_factor in bump_widths:
+        width = width_factor * duration
+        for gap_factor in bump_gaps:
+            offset = duration / 2 + gap_factor * duration + width / 2
+            for side, center in (('before', t0 - offset), ('after', t0 + offset)):
+                if np.abs(center - t0) + width / 2 > half_width:
+                    continue
+                bump_perp = perpendicular(box_fractions(tw, [center], [width], exposure_days)[:, 0])
+                design = np.stack([box_perp, bump_perp], axis=1)
+                normal = design.T @ design
+                if np.linalg.cond(normal) > 1e10:
+                    continue
+                inverse = np.linalg.inv(normal)
+                coefficients = inverse @ (design.T @ flux_perp)
+                bump_amplitude = coefficients[1]
+                bump_snr = bump_amplitude / (sigma * np.sqrt(inverse[1, 1]))
+                if bump_snr > result['bump_snr']:
+                    result.update({'bump_snr': float(bump_snr),
+                                   'bump_ratio': float(bump_amplitude / depth) if depth > 0 else np.nan,
+                                   'bump_side': side,
+                                   'depth_ratio_with_bump': float(-coefficients[0] / depth) if depth > 0 else np.nan})
+    return result
+
+
+def morphology_flags(alternatives, bump_snr_threshold=5.0):
+    """
+    ``bump_adjacent`` when the brightening next to the event found by
+    :func:`alternative_models` is more significant than ``bump_snr_threshold``.
+
+    Validated against the visual decisions of the published search (51 accepted and 747
+    rejected events with vetting sheets): ``bump_snr > 5`` flags 1 of 47 fitted accepted
+    events (2%) and 21% of the rejected ones, while the step model and the bump amplitude
+    and depth ratios did not separate the two groups (``step_ssr_ratio <= 1`` flagged 15%
+    and 17%), so they are only reported.
+    """
+    return ['bump_adjacent'] if alternatives['bump_snr'] > bump_snr_threshold else []
