@@ -22,6 +22,6 @@ Typical use on one light curve::
 from exoml.santo.single_transits.characterization import CharacterizationOptions, CharacterizedEvent, \
     StarParameters, characterize_event, event_seed
 from exoml.santo.single_transits.ephemerides import KnownTransit, close_to_known_transit, known_transits_from_tois, \
-    known_transits_mask
+    known_transits_mask, near_secondary_eclipse
 from exoml.santo.single_transits.regions import STATS_COLUMNS, classify_regions, detect_events, score_extent
 from exoml.santo.single_transits.selection import momentum_dump_times, select_event

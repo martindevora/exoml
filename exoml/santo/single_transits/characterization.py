@@ -13,7 +13,8 @@ import zlib
 import numpy as np
 
 from exoml.santo.single_transits import fit as stfit
-from exoml.santo.single_transits.ephemerides import close_to_known_transit, known_transits_mask
+from exoml.santo.single_transits.ephemerides import close_to_known_transit, known_transits_mask, \
+    near_secondary_eclipse
 from exoml.santo.single_transits.regions import score_extent
 from exoml.santo.single_transits.selection import default_max_gap_s
 
@@ -121,7 +122,10 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
         values: ``t0``, ``duration_h``, ``depth_ppt`` with errors, ``snr``, ``beta``,
         ``snr_red``, ``p_value``, ``expected_false``, the morphology metrics, ``rp_earth``,
         the period fractions (``f_roche``, ``f_excluded``, ``f_repeat``, ``f_single``) and
-        the summary of the allowed periods.
+        the summary of the allowed periods. Flags: ``grid_edge``, ``bump_adjacent``,
+        ``possible_repeat``, ``no_star``, ``no_null`` (no usable random window, so no
+        significance) and ``secondary_phase`` (at phase 0.5 of a known transit, a possible
+        secondary eclipse; ``secondary_of`` names it).
     """
     options = options or CharacterizationOptions()
     rng = np.random.default_rng(seed)
@@ -144,19 +148,24 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
             t0_guess, duration_guess = extent
             result['guess_source'] = f'score>={options.extent_threshold}'
     result.update({'t0_guess': t0_guess, 'duration_guess_h': duration_guess * 24})
-    keep = ~known_transits_mask(time, known_transits) & np.isfinite(flux) & (flux > 1e-7)
+    valid = np.isfinite(flux) & (flux > 1e-7)
+    usable_time = time[valid]
+    keep = valid & ~known_transits_mask(time, known_transits)
     time, flux = time[keep], flux[keep]
+    secondary = near_secondary_eclipse(t0, known_transits, options.known_transit_tolerance_days)
     fit = stfit.fit_event(time, flux, t0_guess, duration_guess, exposure_days, cadence_days,
                           min_max_duration=options.min_max_duration_days)
     if fit is None:
         result['status'] = 'fit_failed'
         return CharacterizedEvent(result)
     null = stfit.null_distribution(time, flux, fit, exposure_days, cadence_days, max_gap_days,
-                                   n_positions=options.null_positions, excluded_times=other_event_times, rng=rng)
+                                   n_positions=options.null_positions, excluded_times=other_event_times, rng=rng,
+                                   usable_time=usable_time)
     significance = stfit.false_alarm_statistics(fit['snr'], null, len(time) * cadence_days, duration_guess)
     beta = significance['beta'] if np.isfinite(significance['beta']) else 1.0
     errors = stfit.injection_recovery(time, flux, fit, exposure_days, cadence_days, max_gap_days,
-                                      n_injections=options.injections, excluded_times=other_event_times, rng=rng)
+                                      n_injections=options.injections, excluded_times=other_event_times, rng=rng,
+                                      usable_time=usable_time)
     if errors['n_injections'] > 0:
         fit.update({'t0_err': errors['t0_err'], 'duration_err': errors['duration_err'],
                     'depth_err': errors['depth_err']})
@@ -173,6 +182,11 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     result.update(alternatives)
     morphology = stfit.morphology_flags(alternatives)
     flags = (['grid_edge'] if fit['grid_edge'] else []) + morphology
+    if significance['n_null'] == 0:
+        flags.append('no_null')
+    if secondary is not None:
+        flags.append('secondary_phase')
+        result['secondary_of'] = secondary.name
     periods, allowed = np.array([]), np.array([])
     if star is not None and star.is_valid():
         radius_err = np.nan_to_num(star.radius_err)

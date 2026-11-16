@@ -197,12 +197,18 @@ def window_is_usable(time, center, half_width, cadence_days, max_gap_days, min_c
     return len(window_time) < 2 or np.max(np.diff(window_time)) <= max_gap_days
 
 
-def random_positions(time, half_width, cadence_days, max_gap_days, n_positions, excluded_times=(), rng=None):
+def random_positions(time, half_width, cadence_days, max_gap_days, n_positions, excluded_times=(), rng=None,
+                     usable_time=None):
     """
     Random window centers of usable data that stay ``2 * half_width`` away from every time in
     ``excluded_times`` (the event itself and other detections).
+
+    ``usable_time`` (default ``time``) are the cadences used to judge gaps and coverage: the
+    light curve before masking known transits, so the holes left by the masks of a
+    short-period planet do not reject every wide window.
     """
     rng = np.random.default_rng(rng)
+    usable_time = time if usable_time is None else np.asarray(usable_time, dtype=float)
     forbidden = np.asarray(excluded_times, dtype=float)
     candidates = time[(time - time.min() > half_width) & (time.max() - time > half_width)]
     if len(forbidden) > 0:
@@ -213,7 +219,7 @@ def random_positions(time, half_width, cadence_days, max_gap_days, n_positions, 
     for center in candidates:
         if len(positions) >= n_positions:
             break
-        if window_is_usable(time, center, half_width, cadence_days, max_gap_days):
+        if window_is_usable(usable_time, center, half_width, cadence_days, max_gap_days):
             positions.append(center)
     return np.array(positions)
 
@@ -224,7 +230,7 @@ def _grid(fit):
 
 
 def null_distribution(time, flux, fit, exposure_days, cadence_days, max_gap_days, n_positions=300, degree=2,
-                      excluded_times=(), rng=None):
+                      excluded_times=(), rng=None, usable_time=None):
     """
     Searches at random positions of the light curve with the same grid as the event.
 
@@ -239,7 +245,8 @@ def null_distribution(time, flux, fit, exposure_days, cadence_days, max_gap_days
     central_index = int(np.argmin(np.abs(fit['t0_offsets']))) * len(fit['durations']) + \
         int(np.argmin(np.abs(fit['durations'] - fit['duration'])))
     positions = random_positions(time, fit['half_width'], cadence_days, max_gap_days, n_positions,
-                                 np.concatenate([[fit['t0']], np.asarray(excluded_times, dtype=float)]), rng)
+                                 np.concatenate([[fit['t0']], np.asarray(excluded_times, dtype=float)]), rng,
+                                 usable_time)
     snr_max, snr_fixed = [], []
     for center in positions:
         search = search_boxes(time, flux, center, fit['half_width'], center + offsets, durations, exposure_days,
@@ -250,7 +257,7 @@ def null_distribution(time, flux, fit, exposure_days, cadence_days, max_gap_days
 
 
 def injection_recovery(time, flux, fit, exposure_days, cadence_days, max_gap_days, n_injections=100, degree=2,
-                       excluded_times=(), rng=None):
+                       excluded_times=(), rng=None, usable_time=None):
     """
     Empirical uncertainties: the best-fit box is injected at random positions of the same
     light curve and recovered with the same grid search.
@@ -267,7 +274,8 @@ def injection_recovery(time, flux, fit, exposure_days, cadence_days, max_gap_day
     """
     offsets, durations = _grid(fit)
     positions = random_positions(time, fit['half_width'], cadence_days, max_gap_days, n_injections,
-                                 np.concatenate([[fit['t0']], np.asarray(excluded_times, dtype=float)]), rng)
+                                 np.concatenate([[fit['t0']], np.asarray(excluded_times, dtype=float)]), rng,
+                                 usable_time)
     recovered = []
     for center in positions:
         window = np.abs(time - center) <= fit['half_width']

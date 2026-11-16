@@ -63,3 +63,13 @@ def test_characterize_event_rejects_dips_after_brightenings():
                               options=CharacterizationOptions(null_positions=60, injections=30,
                                                               reject_morphology=False)).result
     assert kept['status'] == 'candidate'
+
+
+def test_null_windows_ignore_the_holes_of_masked_known_transits():
+    time, flux = _light_curve(seed=6)
+    known = [KnownTransit(epoch=1500.3, period=1.0, duration=2 / 24, name='TOI 1.01')]
+    t0, duration = 1510.5, 8 / 24
+    flux -= 5e-3 * box_fractions(time, [t0], [duration], CADENCE)[:, 0]
+    result = characterize_event(time, flux, t0, int(duration / CADENCE), CADENCE_S, known_transits=known,
+                                options=FAST, seed=7).result
+    assert result['n_null'] > 30 and 'no_null' not in result['flags']

@@ -24,11 +24,24 @@ class KnownTransit:
         Transit duration in days.
     name : str
         Identifier, only informative.
+    epoch_err, period_err : float
+        1-sigma ephemeris uncertainties in days (0 when unknown). Catalog ephemerides
+        propagated over many cycles can drift by more than a transit duration.
     """
     epoch: float
     period: float
     duration: float
     name: str = ''
+    epoch_err: float = 0.0
+    period_err: float = 0.0
+
+    def time_uncertainty(self, ts):
+        """1-sigma uncertainty of the predicted mid-transit closest to ``ts``."""
+        epoch_err = np.nan_to_num(self.epoch_err)
+        if not np.isfinite(self.period) or self.period <= 0:
+            return epoch_err
+        cycles = np.rint((np.asarray(ts, dtype=float) - self.epoch) / self.period)
+        return np.hypot(epoch_err, cycles * np.nan_to_num(self.period_err))
 
 
 def nearest_epoch_offset(ts, t0, period):
@@ -55,17 +68,34 @@ def known_transits_mask(time, known_transits, duration_factor=1.0):
     return mask
 
 
-def close_to_known_transit(t0, known_transits, tolerance_days=0.1, duration_factor=1.0):
+def close_to_known_transit(t0, known_transits, tolerance_days=0.1, duration_factor=1.0, n_sigma=3.0):
     """
     The first known transit closer to ``t0`` than ``max(tolerance_days, duration_factor *
-    duration)``, or ``None``.
+    duration, n_sigma * ephemeris uncertainty)``, or ``None``.
 
     The duration term matches :func:`known_transits_mask`, so events inside the masked
-    cadences are always caught, while ``tolerance_days`` protects against ephemeris drifts.
+    cadences are always caught, while ``tolerance_days`` and the propagated ephemeris
+    uncertainty protect against ephemeris drifts.
     """
     for transit in known_transits:
         offset = nearest_epoch_offset(t0, transit.epoch, transit.period)
-        if np.abs(offset) < max(tolerance_days, duration_factor * transit.duration):
+        tolerance = max(tolerance_days, duration_factor * transit.duration, n_sigma * transit.time_uncertainty(t0))
+        if np.abs(offset) < tolerance:
+            return transit
+    return None
+
+
+def near_secondary_eclipse(t0, known_transits, tolerance_days=0.1, duration_factor=1.0, n_sigma=3.0):
+    """
+    The first periodic known transit whose phase 0.5 (a circular-orbit secondary eclipse) is
+    closer to ``t0`` than the :func:`close_to_known_transit` tolerance, or ``None``.
+    """
+    for transit in known_transits:
+        if not np.isfinite(transit.period) or transit.period <= 0:
+            continue
+        offset = nearest_epoch_offset(t0, transit.epoch + transit.period / 2, transit.period)
+        tolerance = max(tolerance_days, duration_factor * transit.duration, n_sigma * transit.time_uncertainty(t0))
+        if np.abs(offset) < tolerance:
             return transit
     return None
 
@@ -73,8 +103,11 @@ def close_to_known_transit(t0, known_transits, tolerance_days=0.1, duration_fact
 def known_transits_from_tois(tois, epoch_offset=2457000):
     """
     Converts rows of the TOI catalog (``Epoch (BJD)``, ``Period (days)``, ``Duration (hours)``
-    and ``OI`` columns) to :class:`KnownTransit`.
+    and ``OI`` columns, plus the optional ``Epoch (BJD) err`` and ``Period (days) err``) to
+    :class:`KnownTransit`.
     """
     return [KnownTransit(epoch=toi['Epoch (BJD)'] - epoch_offset, period=toi['Period (days)'],
-                         duration=toi['Duration (hours)'] / 24, name=str(toi.get('OI', '')))
+                         duration=toi['Duration (hours)'] / 24, name=str(toi.get('OI', '')),
+                         epoch_err=float(np.nan_to_num(toi.get('Epoch (BJD) err', 0.0))),
+                         period_err=float(np.nan_to_num(toi.get('Period (days) err', 0.0))))
             for _, toi in tois.iterrows()]

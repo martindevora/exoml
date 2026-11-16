@@ -1,8 +1,8 @@
 import numpy as np
 import pandas as pd
 
-from exoml.santo.single_transits.ephemerides import close_to_known_transit, known_transits_from_tois, \
-    known_transits_mask
+from exoml.santo.single_transits.ephemerides import KnownTransit, close_to_known_transit, known_transits_from_tois, \
+    known_transits_mask, near_secondary_eclipse
 from exoml.santo.single_transits.regions import boolean_regions, classify_regions, detect_events, \
     local_transit_statistics, score_extent
 from exoml.santo.single_transits.selection import event_window, has_gaps, has_momentum_dump, momentum_dump_times, \
@@ -150,3 +150,27 @@ def test_detect_events_finds_the_positive_regions():
     assert len(events) == 1
     assert events[0]['duration_points'] == 20 and events[0]['max_score'] == 0.9
     assert events[0]['snr'] > 5
+
+
+def test_known_transit_tolerance_grows_with_the_propagated_ephemeris_error():
+    # TOI 2542.01-like: 0.64 d drift after 178 cycles, period error 0.002 d -> sigma 0.37 d
+    transit = KnownTransit(epoch=2963.88, period=4.1134, duration=0.115, name='TOI 2542.01', epoch_err=0.0067,
+                           period_err=0.0021)
+    t0 = 2963.88 - 178 * 4.1134 + 0.64
+    assert abs(transit.time_uncertainty(t0) - 0.37) < 0.01
+    assert close_to_known_transit(t0, [transit]) is transit
+    assert close_to_known_transit(t0, [KnownTransit(2963.88, 4.1134, 0.115)]) is None
+
+
+def test_secondary_eclipse_phase():
+    transit = KnownTransit(epoch=10.0, period=2.0, duration=0.1)
+    assert near_secondary_eclipse(11.05, [transit]) is transit
+    assert near_secondary_eclipse(11.5, [transit]) is None
+    assert near_secondary_eclipse(11.0, [KnownTransit(10.0, np.nan, 0.1)]) is None
+
+
+def test_tois_ephemeris_errors_are_read():
+    tois = pd.DataFrame({'Epoch (BJD)': [2459000.0], 'Period (days)': [3.0], 'Duration (hours)': [2.0],
+                         'OI': ['TOI 1.01'], 'Epoch (BJD) err': [0.01], 'Period (days) err': [np.nan]})
+    transit = known_transits_from_tois(tois)[0]
+    assert transit.epoch_err == 0.01 and transit.period_err == 0.0
