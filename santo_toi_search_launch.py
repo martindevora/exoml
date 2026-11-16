@@ -73,6 +73,20 @@ def search_tois(tois_file):
     return tois_df, search_df
 
 
+def target_sector(object_id, tois_df, search_df):
+    """
+    First listed sector of the target, the one its search light curve was built from. Targets
+    that no longer pass the search selection (the TOI catalog is updated: periods revised,
+    detections reassigned) fall back to the first sector listed in the whole catalog.
+    """
+    sectors = search_df.loc[search_df['Object Id'] == object_id, 'Sectors']
+    if len(sectors) == 0:
+        sectors = tois_df.loc[tois_df['Object Id'] == object_id, 'Sectors'].astype(str).str.split(',').str[0]
+    if len(sectors) == 0:
+        raise ValueError(f"{object_id} is not in the TOI catalog")
+    return sectors.values[0]
+
+
 def summary(stats_df):
     counts = stats_df['type'].value_counts()
     tp, fp, fn = (int(counts.get(region_type, 0)) for region_type in ('tp', 'fp', 'fn'))
@@ -189,9 +203,13 @@ def vet_stage(args):
             target_dir = f"{args.out_dir}/{object_id}"
             if built_target[0] != object_id:
                 # only the current target is kept in memory: the FPs of a target are consecutive in stats.csv
-                sector = search_df.loc[search_df['Object Id'] == object_id, 'Sectors'].values[0]
+                sector = target_sector(object_id, tois_df, search_df)
                 built_target = (object_id, build_target(object_id, sector, args.cadence, target_dir, args.cache_dir))
             lcbuild, dump_times = built_target[1]
+            lc_time = lcbuild.lc.time.value
+            if not np.nanmin(lc_time) <= row['t0'] <= np.nanmax(lc_time):
+                raise ValueError(f"Downloaded light curve ({np.nanmin(lc_time):.2f}-{np.nanmax(lc_time):.2f}) does "
+                                 f"not contain t0 {row['t0']:.2f}")
             reason, _ = select_event(time, row['t0'], int(row['duration_points']), args.cadence, known_transits,
                                      dump_times=dump_times, tolerance_days=args.toi_tolerance_days,
                                      half_window_factor=args.half_window_factor)
@@ -207,7 +225,14 @@ def vet_stage(args):
                 target_dir, object_id, 0, f"{target_dir}/lc.csv", f"{target_dir}/lc_data.csv", f"{target_dir}/tpfs",
                 lcbuild.tpf_apertures, row['t0'], 1 - row['depth'], duration_minutes, 10, 0.05, 10, None))
             sheet = f"{target_dir}/{object_id}_{args.cadence}_t0_{row['t0']}_st.png"
-            shutil.move(f"{target_dir}/single_transit_0_T0_{row['t0']}.png", sheet)
+            watson_sheet = f"{target_dir}/single_transit_0_T0_{row['t0']}.png"
+            if os.path.exists(watson_sheet):
+                shutil.move(watson_sheet, sheet)
+            else:
+                # WATSON skips events whose window has no data in its own products (e.g. the TPFs)
+                logging.warning(f"WATSON made no sheet for {object_id} {row['t0']}")
+                event['note'] = 'no_watson_sheet'
+                sheet = ''
             title = (f"{target_file} T0={row['t0']:.4f} Duration(h)={duration_minutes / 60:.2f} "
                      f"S/N={row['snr']:.2f} Max Score={row['max_score']:.2f}")
             plot_event(time, flux, 0, len(time), it_start, it_end, title,
