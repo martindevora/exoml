@@ -153,11 +153,21 @@ def vet_stage(args):
     if args.limit is not None:
         fp_df = fp_df.iloc[:args.limit]
     tois_df, search_df = search_tois(args.tois)
+    selection_file = f"{args.out_dir}/vetting_selection.csv"
     selection = []
-    built_targets = {}
+    done = set()
+    if os.path.exists(selection_file):
+        # resume: keep finished events and retry the ones that failed
+        previous = pd.read_csv(selection_file)
+        previous = previous.loc[previous['reason'] != 'error']
+        selection = previous.to_dict('records')
+        done = set(zip(previous['target_file'], previous['t0'].round(6)))
+    built_target = (None, None)
     for _, row in fp_df.iterrows():
         target_file = row['target_file']
         object_id = target_file[:-4]
+        if (target_file, round(row['t0'], 6)) in done:
+            continue
         event = {'target_file': target_file, 'object_id': object_id, 't0': row['t0'],
                  'duration_points': row['duration_points'], 'depth': row['depth'], 'snr': row['snr'],
                  'max_score': row['max_score'], 'reason': 'kept', 'sheet': ''}
@@ -177,10 +187,11 @@ def vet_stage(args):
                 continue
             t0_index, min_index, max_index = window
             target_dir = f"{args.out_dir}/{object_id}"
-            if object_id not in built_targets:
+            if built_target[0] != object_id:
+                # only the current target is kept in memory: the FPs of a target are consecutive in stats.csv
                 sector = search_df.loc[search_df['Object Id'] == object_id, 'Sectors'].values[0]
-                built_targets[object_id] = build_target(object_id, sector, args.cadence, target_dir, args.cache_dir)
-            lcbuild, dump_times = built_targets[object_id]
+                built_target = (object_id, build_target(object_id, sector, args.cadence, target_dir, args.cache_dir))
+            lcbuild, dump_times = built_target[1]
             reason, _ = select_event(time, row['t0'], int(row['duration_points']), args.cadence, known_transits,
                                      dump_times=dump_times, tolerance_days=args.toi_tolerance_days,
                                      half_window_factor=args.half_window_factor)
@@ -209,9 +220,9 @@ def vet_stage(args):
             event['reason'] = 'error'
             event['error'] = repr(e)
         selection.append(event)
-        pd.DataFrame(selection).to_csv(f"{args.out_dir}/vetting_selection.csv", index=False)
+        pd.DataFrame(selection).to_csv(selection_file, index=False)
     selection_df = pd.DataFrame(selection)
-    selection_df.to_csv(f"{args.out_dir}/vetting_selection.csv", index=False)
+    selection_df.to_csv(selection_file, index=False)
     if len(selection_df) > 0:
         logging.info(f"Vet stage finished: {selection_df['reason'].value_counts().to_dict()}")
 
