@@ -189,6 +189,23 @@ def _fit_event_grid(time, flux, t0_guess, t0_span, cadence_days, min_duration, m
             't0_offsets': t0_offsets, 'durations': durations, 'half_width': half_width, 'search': search}
 
 
+def transit_is_complete(time, t0, duration, max_gap_days, margin=0.5):
+    """
+    Whether the fitted transit is fully observed: data cover ``[t0 - (1/2 + margin) T,
+    t0 + (1/2 + margin) T]`` (the transit and ``margin`` durations of baseline before the
+    ingress and after the egress) without any gap longer than ``max_gap_days``. A box fitted
+    against the edge of a gap or of the light curve is a step, not a transit.
+    """
+    half = (0.5 + margin) * duration
+    start, end = t0 - half, t0 + half
+    inside = np.sort(np.asarray(time, dtype=float))
+    inside = inside[(inside >= start) & (inside <= end)]
+    if len(inside) < 2:
+        return False
+    steps = np.diff(np.concatenate([[start], inside, [end]]))
+    return bool(np.max(steps) <= max_gap_days)
+
+
 def window_is_usable(time, center, half_width, cadence_days, max_gap_days, min_coverage=0.8):
     """
     Whether the window has at least ``min_coverage`` of the expected cadences and no gap

@@ -20,7 +20,7 @@ from exoml.santo.single_transits.selection import default_max_gap_s
 from exoml.santo.single_transits.vetting import vet_auxiliary
 
 STATUSES = ('candidate', 'known_transit', 'roche', 'excluded_by_data', 'periodic', 'morphology',
-            'low_significance', 'fit_failed', 'duplicate')
+            'low_significance', 'fit_failed', 'duplicate', 'incomplete_transit')
 
 
 @dataclass(frozen=True)
@@ -70,6 +70,9 @@ class CharacterizationOptions:
         :func:`vetting.vet_auxiliary`): a series flags the event when its empirical ``p_value``
         is below this rate divided by the number of series of the flag (two for the
         centroid and the pointing). Flags only: the status is not changed.
+    transit_margin : float
+        Durations of baseline required before the ingress and after the egress of the fitted
+        transit, with the transit itself, without gaps (``status = 'incomplete_transit'``).
     auxiliary_null_positions : int
         Null positions of the auxiliary series (fast fits; enough for p values of 1e-3).
     """
@@ -86,6 +89,7 @@ class CharacterizationOptions:
     exposure_s: float = None
     significance_only: bool = False
     auxiliary_only: bool = False
+    transit_margin: float = 0.5
     auxiliary_false_flag_rate: float = 0.01
     auxiliary_null_positions: int = 1000
 
@@ -226,6 +230,12 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     if fit is None:
         result['status'] = 'fit_failed'
         return CharacterizedEvent(result)
+    # judged before masking the known transits: their holes are not missing data (as for the nulls)
+    if not stfit.transit_is_complete(usable_time, fit['t0'], fit['duration'], max_gap_days,
+                                     margin=options.transit_margin):
+        result.update({'status': 'incomplete_transit', 't0': fit['t0'], 'duration_h': fit['duration'] * 24,
+                       'depth_ppt': fit['depth'] * 1e3})
+        return CharacterizedEvent(result, fit)
     if auxiliary:
         # its own random stream, so adding the auxiliary series does not change the other results
         auxiliary_columns, auxiliary_flags = vet_auxiliary(

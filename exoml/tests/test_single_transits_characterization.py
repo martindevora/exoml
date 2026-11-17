@@ -195,3 +195,16 @@ def test_a_dip_made_by_subtracting_too_much_background_is_flagged():
                                 auxiliary={'background_flux': (time, background)}).result
     assert 'background_explains_dip' in result['flags'] and result['background_depth_fraction'] < 0.5
     assert abs(result['background_fraction'] - 1) < 0.3
+
+
+def test_a_dip_against_a_gap_is_an_incomplete_transit():
+    time, flux = _light_curve()
+    t0, duration = 1510.0, 3 / 24
+    flux -= 5e-3 * box_fractions(time, [t0], [duration], CADENCE)[:, 0]
+    # the data stop a quarter of a duration after the egress
+    keep = (time < t0 + 0.75 * duration) | (time > t0 + 1.5)
+    time, flux = time[keep], flux[keep]
+    scores = _scores(time, t0, duration)
+    result = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,
+                                star=StarParameters(1.0, 1.0, 0.05, 0.05), options=FAST, seed=1).result
+    assert result['status'] == 'incomplete_transit'

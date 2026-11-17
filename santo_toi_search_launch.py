@@ -20,7 +20,8 @@ observed. ``candidates.csv`` lists every event with its ``status``: ``candidate`
 ``known_transit`` (the TOI catalog used now has a transit there), ``roche``, ``excluded_by_data``,
 ``periodic``, ``morphology`` (a significant brightening next to the dip, i.e. the dip is
 the decrease after an increase; disabled with ``--keep-morphology``), ``low_significance``
-(only with the optional significance cuts), ``fit_failed``, ``duplicate`` (fitted to the same
+(only with the optional significance cuts), ``fit_failed``, ``incomplete_transit`` (the fitted
+transit and half a duration at each side are not fully covered by data), ``duplicate`` (fitted to the same
 transit as another event of the light curve, ``duplicate_of``) or ``error``.
 
 This launcher only handles what is specific to the TOI search (catalog, files, downloads

@@ -166,3 +166,16 @@ def test_false_alarm_statistics_ignore_failed_null_searches():
     assert significance['expected_false'] == significance['fap_upper'] * 200
     assert significance['expected_false_empirical'] == significance['p_value'] * 200
     assert 1.0 < significance['beta'] < 1.5
+
+
+def test_transits_need_data_on_both_sides():
+    from exoml.santo.single_transits.fit import transit_is_complete
+    time = np.arange(0, 3, CADENCE)
+    duration, max_gap = 0.1, 1200 / 86400
+    assert transit_is_complete(time, 1.5, duration, max_gap)
+    # a gap that ends right before the ingress leaves no baseline before it
+    gapped = time[(time < 1.2) | (time > 1.44)]
+    assert not transit_is_complete(gapped, 1.5, duration, max_gap)
+    assert transit_is_complete(gapped, 1.6, duration, max_gap)
+    # the light curve ends during the egress margin
+    assert not transit_is_complete(time[time < 1.53], 1.5, duration, max_gap)
