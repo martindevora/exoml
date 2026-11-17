@@ -24,6 +24,9 @@ AUXILIARY_FLAGS = {'centroids_x': 'centroid_shift', 'centroids_y': 'centroid_shi
 # can make it (subtracting too much background); a drop is what the dimming of the target
 # itself leaking into the background pixels produces
 AUXILIARY_SIGNS = {'background_flux': 1}
+# series fitted with others as linear regressors: the centroid follows the pointing, so only
+# the centroid change that the pointing motion does not explain is tested
+AUXILIARY_REGRESSORS = {'centroids_x': ('motion_x', 'motion_y'), 'centroids_y': ('motion_x', 'motion_y')}
 STATUSES = ('candidate', 'known_transit', 'roche', 'excluded_by_data', 'periodic', 'morphology',
             'low_significance', 'fit_failed', 'duplicate')
 
@@ -98,6 +101,24 @@ class CharacterizedEvent:
     periods: np.ndarray = field(default_factory=lambda: np.array([]))
     allowed_periods: np.ndarray = field(default_factory=lambda: np.array([]))
     null: dict = None
+
+
+def _regressors(auxiliary, names, time):
+    """
+    The ``names`` series of ``auxiliary`` interpolated on ``time``, shape ``(len(time), k)``;
+    None when any of them is missing or has too few valid values.
+    """
+    if not names or not all(name in auxiliary for name in names):
+        return None
+    columns = []
+    for name in names:
+        regressor_time, regressor_values = (np.asarray(values, dtype=float) for values in auxiliary[name])
+        valid = np.isfinite(regressor_time) & np.isfinite(regressor_values)
+        if np.sum(valid) < 10:
+            return None
+        order = np.argsort(regressor_time[valid])
+        columns.append(np.interp(time, regressor_time[valid][order], regressor_values[valid][order]))
+    return np.column_stack(columns)
 
 
 def duplicate_events(t0s, durations, priorities):
@@ -181,7 +202,10 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
         ``centroids_x``, ``centroids_y``, ``motion_x``, ``motion_y`` and ``background_flux``),
         tested for a change during the event (:func:`fit.auxiliary_signal`). Gives the
         ``<name>_shift`` and ``<name>_sigma`` columns and the flags of :data:`AUXILIARY_FLAGS`
-        (one-sided for :data:`AUXILIARY_SIGNS`). ``background_flux`` must be the background
+        (one-sided for :data:`AUXILIARY_SIGNS`). The centroids are fitted with the pointing
+        motion as regressors (:data:`AUXILIARY_REGRESSORS`, ``<name>_decorrelated``), so
+        ``centroid_shift`` is a centroid change the pointing does not explain, and
+        ``motion_event`` a pointing excursion during the event (a dip from jitter). ``background_flux`` must be the background
         in the aperture divided by the median flux of the target: its shift is then the
         depth that the background change would produce, and ``background_fraction`` is that
         over the event depth (about 1 when the background explains the dip).
@@ -242,10 +266,14 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
             series_values = np.asarray(series_values, dtype=float)
             series_valid = np.isfinite(series_time) & np.isfinite(series_values)
             series_keep = series_valid & ~known_transits_mask(series_time, known_transits)
+            regressors = _regressors(auxiliary, AUXILIARY_REGRESSORS.get(name, ()), series_time)
+            if name in AUXILIARY_REGRESSORS:
+                auxiliary_columns[f"{name}_decorrelated"] = regressors is not None
             signal = stfit.auxiliary_signal(series_time[series_keep], series_values[series_keep], fit, exposure_days,
                                             cadence_days, max_gap_days, n_positions=options.null_positions,
                                             excluded_times=other_event_times, rng=auxiliary_rng,
-                                            usable_time=np.sort(series_time[series_valid]))
+                                            usable_time=np.sort(series_time[series_valid]),
+                                            regressors=None if regressors is None else regressors[series_keep])
             auxiliary_columns.update({f"{name}_shift": signal['shift'], f"{name}_sigma": signal['sigma']})
             flag = AUXILIARY_FLAGS.get(name, f"{name}_event")
             sigma = signal['sigma'] * AUXILIARY_SIGNS.get(name, 1)

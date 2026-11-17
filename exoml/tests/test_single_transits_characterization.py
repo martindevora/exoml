@@ -114,3 +114,30 @@ def test_auxiliary_series_flag_a_centroid_shift_during_the_event():
     only = characterize_event(*arguments, auxiliary=auxiliary, **{**options, 'options': CharacterizationOptions(
         null_positions=60, auxiliary_only=True)}).result
     assert only['centroids_x_shift'] == with_auxiliary['centroids_x_shift'] and 'fap_upper' not in only
+
+
+def test_centroid_changes_explained_by_the_pointing_are_not_centroid_shifts():
+    time, flux = _light_curve()
+    t0, duration = 1510.0, 3 / 24
+    box = box_fractions(time, [t0], [duration], CADENCE)[:, 0]
+    flux -= 5e-3 * box
+    scores = _scores(time, t0, duration)
+    rng = np.random.default_rng(4)
+    # a pointing excursion during the event, followed by the centroid
+    motion_x = 0.01 * np.sin(2 * np.pi * time / 0.7) + rng.normal(0, 0.005, len(time)) + 0.05 * box
+    motion_y = rng.normal(0, 0.005, len(time))
+    centroids_x = 1000 + 0.8 * motion_x + rng.normal(0, 0.002, len(time))
+    centroids_y = 800 + 0.8 * motion_y + rng.normal(0, 0.002, len(time)) + 0.01 * box
+    auxiliary = {'centroids_x': (time, centroids_x), 'centroids_y': (time, centroids_y),
+                 'motion_x': (time, motion_x), 'motion_y': (time, motion_y)}
+    result = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,
+                                star=StarParameters(1.0, 1.0, 0.05, 0.05), options=FAST, seed=1,
+                                auxiliary=auxiliary).result
+    assert result['centroids_x_decorrelated'] and abs(result['centroids_x_sigma']) < 3
+    assert result['centroids_y_sigma'] > 5 and abs(result['centroids_y_shift'] - 0.01) < 0.003
+    assert 'motion_event' in result['flags'] and 'centroid_shift' in result['flags']
+    without_motion = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,
+                                        star=StarParameters(1.0, 1.0, 0.05, 0.05), options=FAST, seed=1,
+                                        auxiliary={'centroids_x': (time, centroids_x)}).result
+    # without the pointing the excursion looks like a centroid shift
+    assert not without_motion['centroids_x_decorrelated'] and without_motion['centroids_x_sigma'] > 5

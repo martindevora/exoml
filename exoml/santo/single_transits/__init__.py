@@ -20,7 +20,8 @@ Typical use on one light curve::
                                                scores, star, known)
 """
 from exoml.santo.single_transits.characterization import CharacterizationOptions, CharacterizedEvent, \
-    StarParameters, characterize_event, duplicate_events, event_seed, AUXILIARY_FLAGS, AUXILIARY_SIGNS
+    StarParameters, characterize_event, duplicate_events, event_seed, AUXILIARY_FLAGS, AUXILIARY_SIGNS, \
+    AUXILIARY_REGRESSORS
 from exoml.santo.single_transits.ephemerides import KnownTransit, close_to_known_transit, known_transits_from_tois, \
     known_transits_mask, near_secondary_eclipse
 from exoml.santo.single_transits.regions import STATS_COLUMNS, classify_regions, detect_events, score_extent

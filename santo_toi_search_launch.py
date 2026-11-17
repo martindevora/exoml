@@ -342,7 +342,7 @@ def fit_one_event(args, row, tois_df, other_t0s):
 
 
 AUXILIARY_COLUMNS = [f"{name}_{suffix}" for name in AUXILIARY_SERIES for suffix in ('shift', 'sigma')] + \
-    ['background_fraction']
+    ['background_fraction', 'centroids_x_decorrelated', 'centroids_y_decorrelated']
 SIGNIFICANCE_COLUMNS = ['snr', 'beta', 'snr_red', 'p_value', 'fap', 'fap_upper', 'fap_gumbel', 'gev_shape',
                         'gev_loc', 'gev_scale', 'gev_beyond_endpoint', 'gumbel_rejected', 'expected_false', 'expected_false_empirical', 'n_trials', 'n_null']
 
