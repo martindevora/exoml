@@ -292,8 +292,12 @@ def fit_one_event(args, row, tois_df, other_t0s):
     if characterized.fit is not None:
         target_dir = f"{args.out_dir}/{object_id}"
         os.makedirs(target_dir, exist_ok=True)
-        plot_characterization(characterized, characterization_title(object_id, characterized),
-                              f"{target_dir}/{object_id}_{args.cadence}_t0_{row['t0']}_fit.png")
+        try:
+            plot_characterization(characterized, characterization_title(object_id, characterized),
+                                  f"{target_dir}/{object_id}_{args.cadence}_t0_{row['t0']}_fit.png")
+        except Exception:
+            # a failed figure must not discard the measurement
+            logging.exception(f"Fit plot failed for {object_id} {row['t0']}")
     return result
 
 

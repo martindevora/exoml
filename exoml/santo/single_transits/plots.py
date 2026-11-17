@@ -53,8 +53,12 @@ def plot_characterization(characterized, title, file):
     axs[0].set_xlabel('Time (BTJD)')
     axs[0].set_ylabel('Relative flux')
     axs[0].legend()
+    periods = periods[np.isfinite(periods) & (periods > 0)]
+    allowed = allowed[np.isfinite(allowed) & (allowed > 0)]
     if len(periods) > 0:
-        bins = np.geomspace(max(np.min(periods), 1e-2), np.max(periods), 60)
+        # periods below 0.01 d (unphysical stars) or all equal still need increasing bin edges
+        low = max(np.min(periods), 1e-2)
+        bins = np.geomspace(low, max(np.max(periods), 1.01 * low), 60)
         axs[1].hist(periods, bins=bins, color='lightgray', label='duration + b + star')
         if len(allowed) > 0:
             axs[1].hist(allowed, bins=bins, color='seagreen', label='allowed by the data')
