@@ -15,9 +15,7 @@ Two questions per event, both calibrated with random windows of the same light c
    a centroid change that the pointing does not explain. Flags: ``centroid_shift``,
    ``motion_event``, ``background_event`` (a rise only).
 2. Do the pointing or the background make the dip? The flux is fitted again with them as
-   linear regressors: when the dip loses half its depth, or was significant against the
-   nulls of the flux (``depth_box_p``) and is not against the decorrelated nulls,
-   ``motion_explains_dip`` or ``background_explains_dip`` (the latter only
+   linear regressors: when the dip loses half its depth, ``motion_explains_dip`` or ``background_explains_dip`` (the latter only
    for a background rise, the sign of subtracting too much background; a drop is the dimming
    of the target itself leaking into the background pixels).
 
@@ -108,8 +106,9 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
     false_flag_rate : float
         Probability that noise alone gives the event each flag: a series flags it when its
         ``p`` is below this rate over the number of series of the flag (two for the centroid
-        and the pointing); a dip is explained when its ``p`` is below it without the
-        regressors and not with them (or when it loses half its depth).
+        and the pointing). A dip is explained when it loses half its depth with the
+        regressors (a significance threshold instead flags the weak dips that cross it by
+        chance: 42 of 451 TOI search candidates, most keeping 70-100 % of their depth).
     n_positions : int
         Null positions per series.
 
@@ -160,8 +159,7 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
         fraction = decorrelated['shift'] / plain['shift']
         columns.update({f"depth_without_{key}_ppt": -decorrelated['shift'] * 1e3,
                         f"depth_without_{key}_p": decorrelated['p_value'], f"{key}_depth_fraction": fraction})
-        explained = not fraction >= 0.5 or (plain['p_value'] < false_flag_rate
-                                            and not decorrelated['p_value'] < false_flag_rate)
+        explained = not fraction >= 0.5
         if key == 'background':
             # only a background rise can make a dip
             explained = explained and columns.get('background_flux_shift', np.nan) > 0
