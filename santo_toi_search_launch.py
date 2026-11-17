@@ -49,7 +49,7 @@ import pandas as pd
 
 from exoml.santo.santo_predict_generator import load_prediction_file
 from exoml.santo.single_transits import CharacterizationOptions, StarParameters, characterize_event, \
-    duplicate_events, event_seed, AUXILIARY_FLAGS, \
+    duplicate_events, event_seed, AUXILIARY_FLAG_NAMES, \
     known_transits_from_tois, known_transits_mask, momentum_dump_times, select_event
 from exoml.santo.single_transits.plots import characterization_title, plot_characterization, plot_event, \
     plot_significance
@@ -278,7 +278,7 @@ def characterization_options(args):
                                    max_expected_false=args.max_expected_false,
                                    significance_only=args.significance_only,
                                    auxiliary_only=args.auxiliary_only,
-                                   auxiliary_flag_sigma=args.auxiliary_flag_sigma)
+                                   auxiliary_false_flag_rate=args.auxiliary_false_flag_rate)
 
 
 AUXILIARY_SERIES = ['centroids_x', 'centroids_y', 'motion_x', 'motion_y', 'background_flux']
@@ -341,8 +341,9 @@ def fit_one_event(args, row, tois_df, other_t0s):
     return result
 
 
-AUXILIARY_COLUMNS = [f"{name}_{suffix}" for name in AUXILIARY_SERIES for suffix in ('shift', 'sigma')] + \
-    ['background_fraction', 'centroids_x_decorrelated', 'centroids_y_decorrelated']
+AUXILIARY_COLUMNS = [f"{name}_{suffix}" for name in AUXILIARY_SERIES for suffix in ('shift', 'sigma', 'p')] + \
+    ['background_fraction', 'centroids_x_decorrelated', 'centroids_y_decorrelated', 'depth_without_motion_ppt',
+     'depth_without_motion_p', 'motion_depth_fraction']
 SIGNIFICANCE_COLUMNS = ['snr', 'beta', 'snr_red', 'p_value', 'fap', 'fap_upper', 'fap_gumbel', 'gev_shape',
                         'gev_loc', 'gev_scale', 'gev_beyond_endpoint', 'gumbel_rejected', 'expected_false', 'expected_false_empirical', 'n_trials', 'n_null']
 
@@ -396,7 +397,7 @@ def update_stage(args, selection_df, stats_df, tois_df):
         if args.auxiliary_only:
             flags = candidates_df.at[index, 'flags']
             flags = [flag for flag in (flags.split(';') if isinstance(flags, str) and flags else [])
-                     if flag not in AUXILIARY_FLAGS.values()]
+                     if flag not in AUXILIARY_FLAG_NAMES]
             candidates_df.at[index, 'flags'] = ';'.join(
                 flags + [flag for flag in result.get('auxiliary_flags', '').split(';') if flag])
         candidates_df.to_csv(candidates_file, index=False)
@@ -518,8 +519,8 @@ def main():
     parser.add_argument('--auxiliary-only', action='store_true',
                         help="Fit stage: only recompute the centroid, pointing and background checks (and their "
                              "flags) of the events of candidates.csv with status in --statuses.")
-    parser.add_argument('--auxiliary-flag-sigma', type=float, default=3.0,
-                        help="Fit stage: |sigma| of an auxiliary series change that flags the event.")
+    parser.add_argument('--auxiliary-false-flag-rate', type=float, default=0.01,
+                        help="Fit stage: probability that noise alone gives an event each auxiliary flag.")
     parser.add_argument('--significance-only', action='store_true',
                         help="Fit stage: only recompute the significance (null search, GEV FAP) of the events "
                              "of the existing candidates.csv with a status in --statuses.")

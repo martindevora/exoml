@@ -425,7 +425,7 @@ def fixed_box_amplitude(time, values, center, duration, half_width, exposure_day
 
 
 def auxiliary_signal(time, values, fit, exposure_days, cadence_days, max_gap_days, n_positions=300, degree=2,
-                     excluded_times=(), rng=None, usable_time=None, regressors=None):
+                     excluded_times=(), rng=None, usable_time=None, regressors=None, side='both'):
     """
     Whether an auxiliary series (centroid, pointing or background) changes during the event.
 
@@ -438,10 +438,16 @@ def auxiliary_signal(time, values, fit, exposure_days, cadence_days, max_gap_day
     ``(len(time), k)``) are fitted as linear terms in every window: the pointing motion for
     a centroid, so only the centroid change that the pointing does not explain remains.
 
+    ``p_value = (1 + #(null >= event)) / (1 + n)`` compares the event with the null
+    amplitudes (relative to their median) on the side given by ``side``: ``'both'`` (absolute
+    values), ``'greater'`` (a rise) or ``'less'`` (a drop). It is the calibrated measure: the
+    null amplitudes have heavier tails than a Gaussian (1.5-6 % beyond 3 robust sigma in the
+    TOI search series), so ``sigma`` alone overstates the significance.
+
     Returns
     -------
     dict
-        ``shift`` (amplitude in the units of the series), ``sigma`` and ``n_null``.
+        ``shift`` (amplitude in the units of the series), ``sigma``, ``p_value`` and ``n_null``.
     """
     time = np.asarray(time, dtype=float)
     values = np.asarray(values, dtype=float)
@@ -454,7 +460,7 @@ def auxiliary_signal(time, values, fit, exposure_days, cadence_days, max_gap_day
     time, values = time[order], values[order]
     if regressors is not None:
         regressors = regressors[valid][order]
-    empty = {'shift': np.nan, 'sigma': np.nan, 'n_null': 0}
+    empty = {'shift': np.nan, 'sigma': np.nan, 'p_value': np.nan, 'n_null': 0}
     if len(time) < degree + 5:
         return empty
     shift = fixed_box_amplitude(time, values, fit['t0'], fit['duration'], fit['half_width'], exposure_days, degree,
@@ -469,8 +475,13 @@ def auxiliary_signal(time, values, fit, exposure_days, cadence_days, max_gap_day
     nulls = nulls[np.isfinite(nulls)]
     scatter = _robust_std(nulls)
     if len(nulls) < MIN_NULL_FIT or not scatter > 0:
-        return {'shift': shift, 'sigma': np.nan, 'n_null': len(nulls)}
-    return {'shift': shift, 'sigma': shift / scatter, 'n_null': len(nulls)}
+        return {'shift': shift, 'sigma': np.nan, 'p_value': np.nan, 'n_null': len(nulls)}
+    center = np.median(nulls)
+    sign = {'both': 0, 'greater': 1, 'less': -1}[side]
+    event, null_values = (np.abs(values - center) if sign == 0 else sign * (values - center)
+                          for values in (shift, nulls))
+    p_value = (1 + np.sum(null_values >= event)) / (1 + len(nulls))
+    return {'shift': shift, 'sigma': (shift - center) / scatter, 'p_value': float(p_value), 'n_null': len(nulls)}
 
 
 def roche_period(star_mass, star_radius, planet_density=5500.0):

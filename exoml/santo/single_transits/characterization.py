@@ -23,7 +23,8 @@ AUXILIARY_FLAGS = {'centroids_x': 'centroid_shift', 'centroids_y': 'centroid_shi
 # series flagged only for changes of one sign: a background rise during the dip is the one that
 # can make it (subtracting too much background); a drop is what the dimming of the target
 # itself leaking into the background pixels produces
-AUXILIARY_SIGNS = {'background_flux': 1}
+AUXILIARY_SIGNS = {'background_flux': 'greater'}
+AUXILIARY_FLAG_NAMES = sorted(set(AUXILIARY_FLAGS.values()) | {'background_explains_dip', 'motion_explains_dip'})
 # series fitted with others as linear regressors: the centroid follows the pointing, so only
 # the centroid change that the pointing motion does not explain is tested
 AUXILIARY_REGRESSORS = {'centroids_x': ('motion_x', 'motion_y'), 'centroids_y': ('motion_x', 'motion_y')}
@@ -73,9 +74,13 @@ class CharacterizationOptions:
     auxiliary_only : bool
         Stop after the auxiliary series checks: the result has the fit and auxiliary columns
         only.
-    auxiliary_flag_sigma : float
-        ``|sigma|`` of an auxiliary series (see :func:`fit.auxiliary_signal`) above which the
-        event gets its flag (:data:`AUXILIARY_FLAGS`). Flags only: the status is not changed.
+    auxiliary_false_flag_rate : float
+        Probability that noise alone gives an event each auxiliary flag (:data:`AUXILIARY_FLAGS`):
+        a series flags the event when its empirical ``p_value`` (:func:`fit.auxiliary_signal`)
+        is below this rate divided by the number of series of the flag (two for the
+        centroid and the pointing). Flags only: the status is not changed.
+    auxiliary_null_positions : int
+        Null positions of the auxiliary series (fast fits; enough for p values of 1e-3).
     """
     extent_threshold: float = 0.2
     min_max_duration_days: float = 0.0
@@ -90,7 +95,8 @@ class CharacterizationOptions:
     exposure_s: float = None
     significance_only: bool = False
     auxiliary_only: bool = False
-    auxiliary_flag_sigma: float = 3.0
+    auxiliary_false_flag_rate: float = 0.01
+    auxiliary_null_positions: int = 1000
 
 
 @dataclass
@@ -222,7 +228,10 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
         ``possible_repeat``, ``no_star``, ``no_null`` (no usable random window, so no
         significance), ``secondary_phase`` (at phase 0.5 of a known
         transit, a possible secondary eclipse; ``secondary_of`` names it) and the auxiliary
-        series flags ``centroid_shift``, ``motion_event`` and ``background_event``. A
+        series flags ``centroid_shift``, ``motion_event`` (with ``motion_explains_dip`` when the
+        dip loses half its depth or its significance with the pointing as flux regressors)
+        and ``background_event`` (with ``background_explains_dip`` when the background rise
+        is 0.5-1.5 times the depth). A
         centroid shift is expected for a real transit too when other stars contribute flux to
         the aperture, so it marks events to check, not false positives.
     """
@@ -270,19 +279,37 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
             if name in AUXILIARY_REGRESSORS:
                 auxiliary_columns[f"{name}_decorrelated"] = regressors is not None
             signal = stfit.auxiliary_signal(series_time[series_keep], series_values[series_keep], fit, exposure_days,
-                                            cadence_days, max_gap_days, n_positions=options.null_positions,
+                                            cadence_days, max_gap_days, n_positions=options.auxiliary_null_positions,
                                             excluded_times=other_event_times, rng=auxiliary_rng,
                                             usable_time=np.sort(series_time[series_valid]),
-                                            regressors=None if regressors is None else regressors[series_keep])
-            auxiliary_columns.update({f"{name}_shift": signal['shift'], f"{name}_sigma": signal['sigma']})
+                                            regressors=None if regressors is None else regressors[series_keep],
+                                            side=AUXILIARY_SIGNS.get(name, 'both'))
+            auxiliary_columns.update({f"{name}_shift": signal['shift'], f"{name}_sigma": signal['sigma'],
+                                      f"{name}_p": signal['p_value']})
             flag = AUXILIARY_FLAGS.get(name, f"{name}_event")
-            sigma = signal['sigma'] * AUXILIARY_SIGNS.get(name, 1)
-            significant = sigma > options.auxiliary_flag_sigma if name in AUXILIARY_SIGNS \
-                else abs(sigma) > options.auxiliary_flag_sigma
-            if significant and flag not in auxiliary_flags:
+            n_series = sum(AUXILIARY_FLAGS.get(other, f"{other}_event") == flag for other in auxiliary)
+            if signal['p_value'] < options.auxiliary_false_flag_rate / n_series and flag not in auxiliary_flags:
                 auxiliary_flags.append(flag)
             if name == 'background_flux':
-                auxiliary_columns['background_fraction'] = signal['shift'] / fit['depth']
+                fraction = signal['shift'] / fit['depth']
+                auxiliary_columns['background_fraction'] = fraction
+                if 'background_event' in auxiliary_flags and 0.5 <= fraction <= 1.5:
+                    auxiliary_flags.append('background_explains_dip')
+        motion = _regressors(auxiliary, ('motion_x', 'motion_y'), time)
+        if motion is not None:
+            # does the dip survive when the flux is fitted with the pointing as regressors?
+            plain = stfit.fixed_box_amplitude(time, flux, fit['t0'], fit['duration'], fit['half_width'], exposure_days)
+            decorrelated = stfit.auxiliary_signal(time, flux, fit, exposure_days, cadence_days, max_gap_days,
+                                                  n_positions=options.auxiliary_null_positions,
+                                                  excluded_times=other_event_times, rng=auxiliary_rng,
+                                                  usable_time=usable_time, regressors=motion, side='less')
+            fraction = decorrelated['shift'] / plain if plain < 0 else np.nan
+            auxiliary_columns.update({'depth_without_motion_ppt': -decorrelated['shift'] * 1e3,
+                                      'depth_without_motion_p': decorrelated['p_value'],
+                                      'motion_depth_fraction': fraction})
+            if 'motion_event' in auxiliary_flags and (
+                    not fraction >= 0.5 or not decorrelated['p_value'] < options.auxiliary_false_flag_rate):
+                auxiliary_flags.append('motion_explains_dip')
         result.update(auxiliary_columns)
         result['auxiliary_flags'] = ';'.join(auxiliary_flags)
     if options.auxiliary_only:

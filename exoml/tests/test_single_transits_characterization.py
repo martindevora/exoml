@@ -105,6 +105,7 @@ def test_auxiliary_series_flag_a_centroid_shift_during_the_event():
     assert abs(with_auxiliary['centroids_y_sigma']) < 3 and with_auxiliary['background_flux_sigma'] > 5
     assert abs(with_auxiliary['background_fraction'] - 1) < 0.3
     assert 'centroid_shift' in with_auxiliary['flags'] and 'background_event' in with_auxiliary['flags']
+    assert 'background_explains_dip' in with_auxiliary['flags'] and with_auxiliary['background_flux_p'] < 0.01
     # a background drop (the target dimming in the background pixels) is not flagged
     falling = {**auxiliary, 'background_flux': (time, 0.05 + rng.normal(0, 1e-3, len(time)) - 5e-3 * box)}
     assert 'background_event' not in characterize_event(*arguments, auxiliary=falling, **options).result['flags']
@@ -136,8 +137,28 @@ def test_centroid_changes_explained_by_the_pointing_are_not_centroid_shifts():
     assert result['centroids_x_decorrelated'] and abs(result['centroids_x_sigma']) < 3
     assert result['centroids_y_sigma'] > 5 and abs(result['centroids_y_shift'] - 0.01) < 0.003
     assert 'motion_event' in result['flags'] and 'centroid_shift' in result['flags']
+    # the transit is in the flux whatever the pointing does
+    assert 'motion_explains_dip' not in result['flags'] and result['motion_depth_fraction'] > 0.8
     without_motion = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,
                                         star=StarParameters(1.0, 1.0, 0.05, 0.05), options=FAST, seed=1,
                                         auxiliary={'centroids_x': (time, centroids_x)}).result
     # without the pointing the excursion looks like a centroid shift
-    assert not without_motion['centroids_x_decorrelated'] and without_motion['centroids_x_sigma'] > 5
+    assert not without_motion['centroids_x_decorrelated'] and without_motion['centroids_x_p'] < 0.005
+    assert 'centroid_shift' in without_motion['flags']
+
+
+def test_a_dip_made_by_the_pointing_is_flagged():
+    time, flux = _light_curve()
+    t0, duration = 1510.0, 3 / 24
+    box = box_fractions(time, [t0], [duration], CADENCE)[:, 0]
+    rng = np.random.default_rng(5)
+    motion_x = 0.01 * np.sin(2 * np.pi * time / 0.7) + rng.normal(0, 0.005, len(time)) + 0.05 * box
+    motion_y = rng.normal(0, 0.005, len(time))
+    # the star moves out of the aperture: the flux follows the pointing, there is no transit
+    flux = flux - 0.1 * motion_x
+    scores = _scores(time, t0, duration)
+    result = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,
+                                star=StarParameters(1.0, 1.0, 0.05, 0.05), options=FAST, seed=1,
+                                auxiliary={'motion_x': (time, motion_x), 'motion_y': (time, motion_y)}).result
+    assert 'motion_event' in result['flags'] and 'motion_explains_dip' in result['flags']
+    assert result['motion_depth_fraction'] < 0.5
