@@ -196,3 +196,9 @@ def test_grazing_samples_do_not_allow_any_period():
     periods, b, k = sample_periods(1 / 24, 0, 5e-3, 1.0, 0, 1.0, 0, n_samples=20000, rng=0, return_impact=True)
     assert np.all(np.isfinite(periods)) and np.max(periods) < 1e4
     assert np.all(k <= 0.2 + 1e-9) and np.any(b > 1 - k)
+
+
+def test_a_depth_beyond_the_companion_limit_keeps_its_central_geometries():
+    # 29 ppt on a 1.4 solar-radius star needs k = 0.17 > 0.2 / 1.4: the limit is raised to sqrt(depth)
+    periods = sample_periods(7.2 / 24, 0.27 / 24, 0.0289, 1.405, 0, 1.11, 0, n_samples=2000, rng=0)
+    assert len(periods) > 1000 and np.median(periods) > 1

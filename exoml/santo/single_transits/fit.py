@@ -553,7 +553,8 @@ def radius_ratio_from_depth(depth, b, k_max, iterations=60):
         low = np.where(too_small, middle, low)
         high = np.where(too_small, high, middle)
     k = (low + high) / 2
-    return np.where(covered_fraction(k_max, b) >= depth, k, np.nan)
+    # relative tolerance: k_max = sqrt(depth) must still reproduce the depth at b = 0
+    return np.where(covered_fraction(k_max, b) >= depth * (1 - 1e-9), k, np.nan)
 
 
 def sample_periods(duration, duration_err, depth, star_radius, star_radius_err, star_mass, star_mass_err,

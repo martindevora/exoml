@@ -140,6 +140,11 @@ def period_constraints(time, flux, fit, star, beta, exposure_days, cadence_days,
                                             radius_err, star.mass, mass_err, b_max=options.b_max,
                                             n_samples=options.period_samples, rng=rng, return_impact=True)
     roche = stfit.roche_period(star.mass, star.radius)
+    if len(periods) == 0:
+        # no geometry reproduces the depth and the duration: not a Roche-limit case
+        columns.update({'star_radius': star.radius, 'star_radius_err': radius_err, 'star_mass': star.mass,
+                        'star_mass_err': mass_err, 'rp_earth': rp, 'rp_err_earth': rp_err, 'period_roche': roche})
+        return columns, ['no_periods'], status, periods, allowed
     physical = periods >= roche
     labels = np.full(len(periods), 'roche', dtype=object)
     if np.any(physical):

@@ -334,7 +334,7 @@ PERIOD_COLUMNS = ['star_radius', 'star_radius_err', 'star_mass', 'star_mass_err'
                   'period_p16', 'period_p84', 'period_p97.5']
 # statuses decided by the period constraints, recomputed with --periods-only
 PERIOD_STATUSES = ['roche', 'excluded_by_data', 'periodic']
-PERIOD_FLAGS = ['possible_repeat', 'grazing', 'no_star']
+PERIOD_FLAGS = ['possible_repeat', 'grazing', 'no_star', 'no_periods']
 SIGNIFICANCE_COLUMNS = ['snr', 'beta', 'snr_red', 'p_value', 'fap', 'fap_upper', 'fap_gumbel', 'gev_shape',
                         'gev_loc', 'gev_scale', 'gev_beyond_endpoint', 'gumbel_rejected', 'expected_false', 'expected_false_empirical', 'n_trials', 'n_null']
 
