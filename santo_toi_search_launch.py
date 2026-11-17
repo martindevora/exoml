@@ -20,7 +20,8 @@ observed. ``candidates.csv`` lists every event with its ``status``: ``candidate`
 ``known_transit`` (the TOI catalog used now has a transit there), ``roche``, ``excluded_by_data``,
 ``periodic``, ``morphology`` (a significant brightening next to the dip, i.e. the dip is
 the decrease after an increase; disabled with ``--keep-morphology``), ``low_significance``
-(only with the optional significance cuts), ``fit_failed`` or ``error``.
+(only with the optional significance cuts), ``fit_failed``, ``duplicate`` (fitted to the same
+transit as another event of the light curve, ``duplicate_of``) or ``error``.
 
 This launcher only handles what is specific to the TOI search (catalog, files, downloads
 and WATSON); the search itself is the reusable ``exoml.santo.single_transits`` package,
@@ -47,7 +48,8 @@ import numpy as np
 import pandas as pd
 
 from exoml.santo.santo_predict_generator import load_prediction_file
-from exoml.santo.single_transits import CharacterizationOptions, StarParameters, characterize_event, event_seed, \
+from exoml.santo.single_transits import CharacterizationOptions, StarParameters, characterize_event, \
+    duplicate_events, event_seed, \
     known_transits_from_tois, known_transits_mask, momentum_dump_times, select_event
 from exoml.santo.single_transits.plots import characterization_title, plot_characterization, plot_event, \
     plot_significance
@@ -360,6 +362,29 @@ def significance_stage(args, selection_df, stats_df, tois_df):
     return candidates_df
 
 
+def mark_duplicates(candidates_df):
+    """
+    Events of a light curve fitted to the same transit as another one get ``status =
+    'duplicate'`` and ``duplicate_of`` (the ``t0_santo`` of the kept event, the one with the
+    highest SANTO score).
+    """
+    if len(candidates_df) == 0 or 't0' not in candidates_df:
+        return candidates_df
+    candidates_df = candidates_df.copy()
+    if 'duplicate_of' not in candidates_df:
+        candidates_df['duplicate_of'] = np.nan
+    fitted = ~candidates_df['status'].isin(['duplicate', 'error', 'known_transit', 'fit_failed'])
+    for _, target_df in candidates_df.loc[fitted].groupby('target_file'):
+        duplicate_of = duplicate_events(target_df['t0'], target_df['duration_h'] / 24, target_df['max_score'])
+        for index, kept in zip(target_df.index, duplicate_of):
+            if kept >= 0:
+                candidates_df.loc[index, ['status', 'duplicate_of']] = ['duplicate', target_df['t0_santo'].iloc[kept]]
+    duplicates = int(np.sum(candidates_df['status'] == 'duplicate'))
+    if duplicates > 0:
+        logging.info(f"{duplicates} events fitted to the same transit as another event marked as duplicate")
+    return candidates_df
+
+
 def fit_stage(args):
     selection_df = pd.read_csv(f"{args.out_dir}/vetting_selection.csv")
     events_df = selection_df.loc[selection_df['reason'] == 'kept']
@@ -376,8 +401,20 @@ def fit_stage(args):
     if args.significance_only:
         significance_stage(args, selection_df, stats_df, tois_df)
         return
+    candidates_file = f"{args.out_dir}/candidates.csv"
+    done = {}
+    if args.resume and os.path.exists(candidates_file):
+        previous = pd.read_csv(candidates_file)
+        shutil.copy(candidates_file, f"{args.out_dir}/candidates_before_resume.csv")
+        for _, previous_row in previous.loc[previous['status'] != 'error'].iterrows():
+            done[(previous_row['target_file'], round(previous_row['t0_santo'], 6))] = previous_row.to_dict()
+        logging.info(f"Resuming: {len(done)} events already fitted, errors are retried")
     rows = []
     for _, row in events_df.iterrows():
+        key = (row['target_file'], round(row['t0'], 6))
+        if key in done:
+            rows.append(done[key])
+            continue
         logging.info(f"Fitting {row['object_id']} t0={row['t0']}")
         other_t0s = stats_df.loc[(stats_df['target_file'] == row['target_file']) & (stats_df['type'] == 'fp')
                                  & (np.abs(stats_df['t0'] - row['t0']) > 1e-6), 't0'].to_numpy()
@@ -387,9 +424,9 @@ def fit_stage(args):
             logging.exception(f"Error fitting {row['object_id']} {row['t0']}")
             rows.append({'target_file': row['target_file'], 'object_id': row['object_id'], 't0_santo': row['t0'],
                          'status': 'error', 'flags': repr(e)})
-        pd.DataFrame(rows).to_csv(f"{args.out_dir}/candidates.csv", index=False)
-    candidates_df = pd.DataFrame(rows)
-    candidates_df.to_csv(f"{args.out_dir}/candidates.csv", index=False)
+        pd.DataFrame(rows).to_csv(candidates_file, index=False)
+    candidates_df = mark_duplicates(pd.DataFrame(rows))
+    candidates_df.to_csv(candidates_file, index=False)
     if len(candidates_df) > 0:
         logging.info(f"Fit stage finished: {candidates_df['status'].value_counts().to_dict()}")
         if 'snr_red' in candidates_df:
@@ -434,6 +471,8 @@ def main():
     parser.add_argument('--max-expected-false', type=float,
                         help="Fit stage: optional cut on the expected false alarms in the light curve.")
     parser.add_argument('--plot', action='store_true', help="Plot light curve, scores and spectrum per target.")
+    parser.add_argument('--resume', action='store_true',
+                        help="Fit stage: keep the events already in candidates.csv and retry the errors.")
     parser.add_argument('--significance-only', action='store_true',
                         help="Fit stage: only recompute the significance (null search, GEV FAP) of the events "
                              "of the existing candidates.csv with a status in --statuses.")

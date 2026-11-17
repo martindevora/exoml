@@ -73,3 +73,12 @@ def test_null_windows_ignore_the_holes_of_masked_known_transits():
     result = characterize_event(time, flux, t0, int(duration / CADENCE), CADENCE_S, known_transits=known,
                                 options=FAST, seed=7).result
     assert result['n_null'] > 30 and 'no_null' not in result['flags']
+
+
+def test_events_fitted_to_the_same_transit_are_duplicates():
+    from exoml.santo.single_transits import duplicate_events
+    t0s = [10.0, 10.02, 12.0, np.nan, 12.3]
+    durations = [0.2, 0.2, 0.2, 0.2, 0.2]
+    scores = [0.6, 0.9, 0.7, 0.99, 0.8]
+    # 10.0 and 10.02 are one transit (the higher score kept); 12.3 is 1.5 durations from 12.0
+    assert list(duplicate_events(t0s, durations, scores)) == [1, -1, -1, -1, -1]

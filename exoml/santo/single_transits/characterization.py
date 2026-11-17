@@ -19,7 +19,7 @@ from exoml.santo.single_transits.regions import score_extent
 from exoml.santo.single_transits.selection import default_max_gap_s
 
 STATUSES = ('candidate', 'known_transit', 'roche', 'excluded_by_data', 'periodic', 'morphology',
-            'low_significance', 'fit_failed')
+            'low_significance', 'fit_failed', 'duplicate')
 
 
 @dataclass(frozen=True)
@@ -84,6 +84,49 @@ class CharacterizedEvent:
     periods: np.ndarray = field(default_factory=lambda: np.array([]))
     allowed_periods: np.ndarray = field(default_factory=lambda: np.array([]))
     null: dict = None
+
+
+def duplicate_events(t0s, durations, priorities):
+    """
+    Events of one light curve whose fits ended on the same transit (SANTO can split one dip
+    into two regions, and both fits then converge to it): two events are the same when their
+    fitted mid-times are closer than half their mean duration.
+
+    Parameters
+    ----------
+    t0s, durations : array-like
+        Fitted mid-times and durations (days); NaN for events without a fit, never duplicates.
+    priorities : array-like
+        The event kept in each group is the one with the highest priority (the SANTO score,
+        so the choice does not depend on the significance).
+
+    Returns
+    -------
+    numpy.ndarray
+        Per event, the index of the event it duplicates, or -1 when it is kept.
+    """
+    t0s, durations, priorities = (np.asarray(values, dtype=float) for values in (t0s, durations, priorities))
+    duplicate_of = np.full(len(t0s), -1)
+    fitted = np.flatnonzero(np.isfinite(t0s) & np.isfinite(durations))
+    group = {index: index for index in fitted}
+
+    def root(index):
+        while group[index] != index:
+            index = group[index]
+        return index
+    for i_position, i in enumerate(fitted):
+        for j in fitted[i_position + 1:]:
+            if abs(t0s[i] - t0s[j]) < (durations[i] + durations[j]) / 4:
+                group[root(j)] = root(i)
+    members = {}
+    for index in fitted:
+        members.setdefault(root(index), []).append(index)
+    for indexes in members.values():
+        kept = max(indexes, key=lambda index: (priorities[index], -index))
+        for index in indexes:
+            if index != kept:
+                duplicate_of[index] = kept
+    return duplicate_of
 
 
 def event_seed(*keys):
