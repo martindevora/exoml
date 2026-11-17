@@ -516,22 +516,68 @@ def roche_period(star_mass, star_radius, planet_density=5500.0):
     return 2 * np.pi * np.sqrt(a ** 3 / (G * mass)) / SECONDS_PER_DAY
 
 
+MAX_COMPANION_RADIUS = 0.2  # solar radii (~2 Jupiter radii): larger companions are not planets
+
+
+def covered_fraction(k, b):
+    """
+    Fraction of a uniform stellar disk (radius 1) covered by a disk of radius ``k`` whose
+    centre is at a projected distance ``b``: the transit depth without limb darkening.
+    """
+    k, b = np.broadcast_arrays(np.asarray(k, dtype=float), np.asarray(b, dtype=float))
+    fraction = np.zeros(k.shape)
+    inside = b <= 1 - k
+    fraction[inside] = k[inside] ** 2
+    fraction[b <= k - 1] = 1.0
+    partial = (b > np.abs(1 - k)) & (b < 1 + k)
+    kp, bp = k[partial], b[partial]
+    area = (kp ** 2 * np.arccos(np.clip((bp ** 2 + kp ** 2 - 1) / (2 * bp * kp), -1, 1))
+            + np.arccos(np.clip((bp ** 2 + 1 - kp ** 2) / (2 * bp), -1, 1))
+            - 0.5 * np.sqrt(np.clip((-bp + kp + 1) * (bp + kp - 1) * (bp - kp + 1) * (bp + kp + 1), 0, None)))
+    fraction[partial] = area / np.pi
+    return fraction
+
+
+def radius_ratio_from_depth(depth, b, k_max, iterations=60):
+    """
+    Radius ratio ``k`` that covers the fraction ``depth`` of the stellar disk at impact
+    parameter ``b`` (:func:`covered_fraction` grows with ``k``), by bisection up to
+    ``k_max``; NaN when even ``k_max`` covers less.
+    """
+    b = np.asarray(b, dtype=float)
+    k_max = np.broadcast_to(np.asarray(k_max, dtype=float), b.shape)
+    low, high = np.zeros(b.shape), k_max.copy()
+    for _ in range(iterations):
+        middle = (low + high) / 2
+        too_small = covered_fraction(middle, b) < depth
+        low = np.where(too_small, middle, low)
+        high = np.where(too_small, high, middle)
+    k = (low + high) / 2
+    return np.where(covered_fraction(k_max, b) >= depth, k, np.nan)
+
+
 def sample_periods(duration, duration_err, depth, star_radius, star_radius_err, star_mass, star_mass_err,
-                   b_max=None, n_samples=20000, rng=None, return_impact=False):
+                   b_max=None, n_samples=20000, rng=None, return_impact=False,
+                   max_companion_radius=MAX_COMPANION_RADIUS):
     """
     Circular-orbit periods compatible with the transit duration.
 
-    Uses ``T14 = P / pi * R* / a * sqrt((1 + k)^2 - b^2)`` with Kepler's third law, a
-    uniform impact parameter in ``[0, b_max]`` (isotropic orbits; ``b_max = 1 + k`` by
-    default, every transiting geometry including the grazing ones, ``b > 1 - k``),
-    ``k = sqrt(depth)`` and Gaussian duration, stellar radius and stellar mass (truncated to
-    positive values). For a grazing transit the depth underestimates ``k``, so its periods
-    are approximate.
+    Uses ``T14 = P / pi * R* / a * sqrt((1 + k)^2 - b^2)`` with Kepler's third law and
+    Gaussian duration, stellar radius and stellar mass (truncated to positive values).
+
+    The impact parameter is uniform (isotropic orbits) up to ``b_max``, or by default up to
+    ``1 + k_max`` with ``k_max = max_companion_radius / R*``: every transiting geometry,
+    grazing ones included. For each ``b`` the radius ratio is the one that produces the
+    observed depth (:func:`radius_ratio_from_depth`; ``sqrt(depth)`` for a full transit, larger
+    for a grazing one), and geometries that would need a companion larger than
+    ``max_companion_radius`` are discarded. Without this, a grazing chord close to 0 would
+    make any duration compatible with an arbitrarily long period.
 
     Returns
     -------
-    numpy.ndarray or (numpy.ndarray, numpy.ndarray)
-        Periods in days, and the impact parameters with ``return_impact``.
+    numpy.ndarray or (numpy.ndarray, numpy.ndarray, numpy.ndarray)
+        Periods in days of the valid samples (fewer than ``n_samples`` when some are
+        discarded), and their impact parameters and radius ratios with ``return_impact``.
     """
     rng = np.random.default_rng(rng)
 
@@ -543,15 +589,19 @@ def sample_periods(duration, duration_err, depth, star_radius, star_radius_err, 
         return values
 
     durations = positive_normal(duration, duration_err) * SECONDS_PER_DAY
-    radii = positive_normal(star_radius, star_radius_err) * R_SUN
+    star_radii = positive_normal(star_radius, star_radius_err)
+    radii = star_radii * R_SUN
     masses = positive_normal(star_mass, star_mass_err) * M_SUN
-    k = np.sqrt(max(depth, 0))
-    # b = 1 + k has a zero chord (infinite period): drawn from the open interval
-    b = rng.uniform(0, (1 + k) * (1 - 1e-9) if b_max is None else b_max, n_samples)
-    chord = np.sqrt((1 + k) ** 2 - b ** 2)
-    period_third = np.pi * durations / (radii * chord * (4 * np.pi ** 2 / (G * masses)) ** (1 / 3))
+    depth = max(depth, 0)
+    k_max = np.maximum(max_companion_radius / star_radii, np.sqrt(depth))
+    b = rng.uniform(0, 1, n_samples) * ((1 + k_max) if b_max is None else b_max)
+    k = radius_ratio_from_depth(depth, b, k_max)
+    chord = np.sqrt(np.clip((1 + k) ** 2 - b ** 2, 0, None))
+    valid = np.isfinite(k) & (chord > 0)
+    period_third = np.pi * durations[valid] / (radii[valid] * chord[valid] *
+                                               (4 * np.pi ** 2 / (G * masses[valid])) ** (1 / 3))
     periods = period_third ** 3 / SECONDS_PER_DAY
-    return (periods, b) if return_impact else periods
+    return (periods, b[valid], k[valid]) if return_impact else periods
 
 
 def epoch_grid_fits(time, flux, duration, exposure_days, cadence_days, half_width, step=None, degree=2,

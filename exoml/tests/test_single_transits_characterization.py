@@ -68,7 +68,8 @@ def test_characterize_event_rejects_dips_after_brightenings():
 def test_null_windows_ignore_the_holes_of_masked_known_transits():
     time, flux = _light_curve(seed=6)
     known = [KnownTransit(epoch=1500.3, period=1.0, duration=2 / 24, name='TOI 1.01')]
-    t0, duration = 1510.5, 8 / 24
+    # the event and half a duration at each side stay clear of the masked transits (1510.3, 1511.3)
+    t0, duration = 1510.8, 8 / 24
     flux -= 5e-3 * box_fractions(time, [t0], [duration], CADENCE)[:, 0]
     result = characterize_event(time, flux, t0, int(duration / CADENCE), CADENCE_S, known_transits=known,
                                 options=FAST, seed=7).result
@@ -212,8 +213,9 @@ def test_a_dip_against_a_gap_is_an_incomplete_transit():
 
 def test_a_short_transit_is_only_allowed_as_a_grazing_one():
     time, flux = _light_curve()
-    # 1 h around the Sun: a central transit implies P ~ 0.2 d, which the 20 days of data exclude
-    t0, duration = 1510.0, 1 / 24
+    # 2.5 h around the Sun: a central transit implies P ~ 2.6 d, which the 20 days of data exclude, while
+    # periods above 10 d need b ~ 0.97 > 1 - k (a 1 h transit would need a companion above 2 Jupiter radii)
+    t0, duration = 1510.0, 2.5 / 24
     flux -= 5e-3 * box_fractions(time, [t0], [duration], CADENCE)[:, 0]
     scores = _scores(time, t0, duration)
     result = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,

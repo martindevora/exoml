@@ -52,8 +52,8 @@ class CharacterizationOptions:
     null_positions, injections, period_samples : int
         Sizes of the null search, the injection-recovery test and the period sampling.
     b_max : float or None
-        Maximum impact parameter of the period sampling; ``1 + k`` (every transiting
-        geometry, grazing included) when ``None``.
+        Maximum impact parameter of the period sampling; every transiting geometry,
+        grazing included, when ``None`` (see :func:`fit.sample_periods`).
     reject_morphology : bool
         Events flagged ``bump_adjacent`` get ``status = 'morphology'``.
     min_snr_red, max_expected_false : float or None
@@ -136,7 +136,7 @@ def period_constraints(time, flux, fit, star, beta, exposure_days, cadence_days,
     mass_err = np.nan_to_num(star.mass_err)
     rp = star.radius * np.sqrt(fit['depth']) * stfit.R_SUN / stfit.R_EARTH
     rp_err = rp * np.sqrt((radius_err / star.radius) ** 2 + (fit['depth_err'] / (2 * fit['depth'])) ** 2)
-    periods, impacts = stfit.sample_periods(fit['duration'], fit['duration_err'], fit['depth'], star.radius,
+    periods, impacts, ratios = stfit.sample_periods(fit['duration'], fit['duration_err'], fit['depth'], star.radius,
                                             radius_err, star.mass, mass_err, b_max=options.b_max,
                                             n_samples=options.period_samples, rng=rng, return_impact=True)
     roche = stfit.roche_period(star.mass, star.radius)
@@ -150,7 +150,7 @@ def period_constraints(time, flux, fit, star, beta, exposure_days, cadence_days,
     allowed = periods[labels == 'single']
     fractions = {f"f_{label}": float(np.mean(labels == label)) for label in ('roche', 'excluded', 'repeat', 'single')}
     # grazing: the planet covers only part of the disk (b > 1 - k); its radius is then underestimated
-    grazing = impacts[labels == 'single'] > 1 - np.sqrt(fit['depth'])
+    grazing = impacts[labels == 'single'] > 1 - ratios[labels == 'single']
     fractions['f_grazing'] = float(np.mean(grazing)) if len(allowed) > 0 else np.nan
     columns.update({'star_radius': star.radius, 'star_radius_err': radius_err, 'star_mass': star.mass,
                     'star_mass_err': mass_err, 'rp_earth': rp, 'rp_err_earth': rp_err, 'period_roche': roche,
@@ -297,8 +297,8 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     if fit is None:
         result['status'] = 'fit_failed'
         return CharacterizedEvent(result)
-    # judged before masking the known transits: their holes are not missing data (as for the nulls)
-    if not stfit.transit_is_complete(usable_time, fit['t0'], fit['duration'], max_gap_days,
+    # judged on the data used by the fit: the holes of masked known transits leave no baseline either
+    if not stfit.transit_is_complete(time, fit['t0'], fit['duration'], max_gap_days,
                                      margin=options.transit_margin):
         result.update({'status': 'incomplete_transit', 't0': fit['t0'], 'duration_h': fit['duration'] * 24,
                        'depth_ppt': fit['depth'] * 1e3})

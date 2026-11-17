@@ -179,3 +179,20 @@ def test_transits_need_data_on_both_sides():
     assert transit_is_complete(gapped, 1.6, duration, max_gap)
     # the light curve ends during the egress margin
     assert not transit_is_complete(time[time < 1.53], 1.5, duration, max_gap)
+
+
+def test_grazing_geometry_needs_a_larger_companion_for_the_same_depth():
+    from exoml.santo.single_transits.fit import covered_fraction, radius_ratio_from_depth
+    assert np.isclose(covered_fraction(0.1, 0.0), 0.01)
+    assert np.isclose(covered_fraction(0.1, 1.0), 0.005, rtol=0.1)
+    assert covered_fraction(0.1, 1.2) == 0
+    k = radius_ratio_from_depth(0.01, np.array([0.0, 0.95, 1.05, 1.5]), 0.3)
+    assert np.isclose(k[0], 0.1, rtol=1e-6) and k[1] > 0.1 and k[2] > k[1] and np.isnan(k[3])
+
+
+def test_grazing_samples_do_not_allow_any_period():
+    # a 1 h transit around the Sun: the longest periods need ever larger grazing companions,
+    # so the sampled periods stay bounded instead of diverging at b = 1 + k
+    periods, b, k = sample_periods(1 / 24, 0, 5e-3, 1.0, 0, 1.0, 0, n_samples=20000, rng=0, return_impact=True)
+    assert np.all(np.isfinite(periods)) and np.max(periods) < 1e4
+    assert np.all(k <= 0.2 + 1e-9) and np.any(b > 1 - k)
