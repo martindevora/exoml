@@ -272,7 +272,8 @@ def injection_recovery(time, flux, fit, exposure_days, cadence_days, max_gap_day
     -------
     dict
         ``t0_err``, ``duration_err`` and ``depth_err`` (robust standard deviations of the
-        recovered minus injected values), ``depth_bias`` (median relative depth error) and
+        recovered minus injected values; ``t0_err`` and ``duration_err`` at least half a grid
+        step), ``depth_bias`` (median relative depth error) and
         ``n_injections``.
     """
     offsets, durations = _grid(fit)
@@ -295,7 +296,10 @@ def injection_recovery(time, flux, fit, exposure_days, cadence_days, max_gap_day
         return {'t0_err': np.nan, 'duration_err': np.nan, 'depth_err': np.nan, 'depth_bias': np.nan,
                 'n_injections': 0}
     recovered = np.array(recovered)
-    log_duration_err = _robust_std(recovered[:, 1])
+    # the recovered durations are grid values: when most injections return the injected one the
+    # robust scatter is 0, so it is floored at half a grid step (as t0 at half a cadence)
+    log_step = np.log(fit['durations'][1] / fit['durations'][0]) if len(fit['durations']) > 1 else 0.0
+    log_duration_err = max(_robust_std(recovered[:, 1]), log_step / 2)
     return {'t0_err': max(_robust_std(recovered[:, 0]), cadence_days / 2),
             'duration_err': fit['duration'] * (np.exp(log_duration_err) - 1),
             'depth_err': _robust_std(recovered[:, 2]),

@@ -92,6 +92,16 @@ def test_injection_recovery_gives_realistic_errors():
     assert abs(errors['depth_bias']) < 0.3
 
 
+def test_duration_errors_are_at_least_half_a_grid_step():
+    duration, depth = 3 / 24, 2e-2
+    # a deep transit: every injection recovers the injected grid duration, robust scatter 0
+    time, flux = _light_curve(depth, [10.0], duration, sigma=5e-4, seed=11)
+    fit = fit_event(time, flux, 10.0, duration, CADENCE, CADENCE)
+    errors = injection_recovery(time, flux, fit, CADENCE, CADENCE, 1200 / 86400, n_injections=40, rng=3)
+    half_step = np.sqrt(fit['durations'][1] / fit['durations'][0]) - 1
+    assert errors['duration_err'] >= 0.99 * half_step * fit['duration']
+
+
 def test_alternative_models_tell_transits_from_steps_and_bump_dips():
     duration = 2 / 24
     time, flux = _light_curve(4e-3, [10.0], duration, sigma=1e-3, seed=7)
