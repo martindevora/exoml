@@ -51,8 +51,9 @@ class CharacterizationOptions:
         ``status = 'known_transit'``.
     null_positions, injections, period_samples : int
         Sizes of the null search, the injection-recovery test and the period sampling.
-    b_max : float
-        Maximum impact parameter of the period sampling.
+    b_max : float or None
+        Maximum impact parameter of the period sampling; ``1 + k`` (every transiting
+        geometry, grazing included) when ``None``.
     reject_morphology : bool
         Events flagged ``bump_adjacent`` get ``status = 'morphology'``.
     min_snr_red, max_expected_false : float or None
@@ -62,6 +63,11 @@ class CharacterizationOptions:
     significance_only : bool
         Stop after the null search: the result has the fit and significance columns only
         (to recompute the significance of events already characterized).
+    periods_only : bool
+        Stop after the fit and recompute only the radius and periods, with the
+        ``duration_err`` and ``beta`` given in ``period_inputs`` (to update events already
+        characterized; the period sampling has its own random stream, so the result is the
+        one of a full run).
     auxiliary_only : bool
         Stop after the auxiliary series checks: the result has the fit and auxiliary columns
         only.
@@ -82,13 +88,14 @@ class CharacterizationOptions:
     null_positions: int = 300
     injections: int = 100
     period_samples: int = 20000
-    b_max: float = 0.9
+    b_max: float = None
     reject_morphology: bool = True
     min_snr_red: float = None
     max_expected_false: float = None
     exposure_s: float = None
     significance_only: bool = False
     auxiliary_only: bool = False
+    periods_only: bool = False
     transit_margin: float = 0.5
     auxiliary_false_flag_rate: float = 0.01
     auxiliary_null_positions: int = 1000
@@ -102,6 +109,61 @@ class CharacterizedEvent:
     periods: np.ndarray = field(default_factory=lambda: np.array([]))
     allowed_periods: np.ndarray = field(default_factory=lambda: np.array([]))
     null: dict = None
+
+
+def period_constraints(time, flux, fit, star, beta, exposure_days, cadence_days, options, rng=None):
+    """
+    Planet radius and orbital periods of a fitted event (see :func:`fit.sample_periods` and
+    :func:`fit.classify_periods`): the periods compatible with the duration and the star,
+    confronted with the Roche limit and with the other epochs of the light curve.
+
+    ``fit`` needs ``duration_err`` (the injection-recovery one) and ``beta`` is the red-noise
+    factor. The sampling has its own random stream (``rng``), so it can be recomputed alone.
+
+    Returns
+    -------
+    (dict, list, str or None, numpy.ndarray, numpy.ndarray)
+        The columns, the flags (``possible_repeat``, ``grazing`` or ``no_star``), the status
+        (``'roche'``, ``'periodic'``, ``'excluded_by_data'`` or None), and the sampled and
+        allowed periods.
+    """
+    columns, flags, status = {}, [], None
+    periods, allowed = np.array([]), np.array([])
+    if star is None or not star.is_valid():
+        return columns, ['no_star'], status, periods, allowed
+    rng = np.random.default_rng(rng)
+    radius_err = np.nan_to_num(star.radius_err)
+    mass_err = np.nan_to_num(star.mass_err)
+    rp = star.radius * np.sqrt(fit['depth']) * stfit.R_SUN / stfit.R_EARTH
+    rp_err = rp * np.sqrt((radius_err / star.radius) ** 2 + (fit['depth_err'] / (2 * fit['depth'])) ** 2)
+    periods, impacts = stfit.sample_periods(fit['duration'], fit['duration_err'], fit['depth'], star.radius,
+                                            radius_err, star.mass, mass_err, b_max=options.b_max,
+                                            n_samples=options.period_samples, rng=rng, return_impact=True)
+    roche = stfit.roche_period(star.mass, star.radius)
+    physical = periods >= roche
+    labels = np.full(len(periods), 'roche', dtype=object)
+    if np.any(physical):
+        depth_err_white = fit['search']['depth_err'][fit['search']['best']]
+        epochs = stfit.epoch_grid_fits(time, flux, fit['duration'], exposure_days, cadence_days, fit['half_width'])
+        labels[physical] = stfit.classify_periods(periods[physical], fit['t0'], fit['depth'], depth_err_white,
+                                                  epochs, beta=beta)
+    allowed = periods[labels == 'single']
+    fractions = {f"f_{label}": float(np.mean(labels == label)) for label in ('roche', 'excluded', 'repeat', 'single')}
+    # grazing: the planet covers only part of the disk (b > 1 - k); its radius is then underestimated
+    grazing = impacts[labels == 'single'] > 1 - np.sqrt(fit['depth'])
+    fractions['f_grazing'] = float(np.mean(grazing)) if len(allowed) > 0 else np.nan
+    columns.update({'star_radius': star.radius, 'star_radius_err': radius_err, 'star_mass': star.mass,
+                    'star_mass_err': mass_err, 'rp_earth': rp, 'rp_err_earth': rp_err, 'period_roche': roche,
+                    **fractions, **stfit.period_summary(allowed)})
+    if not np.any(physical):
+        status = 'roche'
+    elif len(allowed) == 0:
+        status = 'periodic' if fractions['f_repeat'] > 0 else 'excluded_by_data'
+    if fractions['f_repeat'] >= 0.01:
+        flags.append('possible_repeat')
+    if len(allowed) > 0 and fractions['f_grazing'] > 0.5:
+        flags.append('grazing')
+    return columns, flags, status, periods, allowed
 
 
 def duplicate_events(t0s, durations, priorities):
@@ -153,7 +215,7 @@ def event_seed(*keys):
 
 
 def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, star=None, known_transits=(),
-                       other_event_times=(), options=None, seed=None, auxiliary=None):
+                       other_event_times=(), options=None, seed=None, auxiliary=None, period_inputs=None):
     """
     Characterizes one single-transit event.
 
@@ -180,6 +242,9 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     options : CharacterizationOptions, optional
     seed : int, optional
         Random seed (see :func:`event_seed`).
+    period_inputs : dict, optional
+        ``duration_err`` (days) and ``beta`` of an event already characterized, for
+        ``options.periods_only``.
     auxiliary : dict, optional
         Auxiliary series of the same data, ``{name: (time, values)}`` (see
         :func:`vetting.auxiliary_from_lc_data`): the centroid, pointing and background checks
@@ -192,7 +257,9 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
         ``snr_red``, ``p_value``, ``fap``, ``fap_upper``, ``fap_gumbel``, ``expected_false``, ``n_trials``,
         the morphology metrics, ``rp_earth``, the period fractions (``f_roche``,
         ``f_excluded``, ``f_repeat``, ``f_single``) and the summary of the allowed periods.
-        ``null`` holds the null search arrays. Flags: ``grid_edge``, ``bump_adjacent``,
+        ``null`` holds the null search arrays. ``f_grazing`` is the fraction of the allowed
+        periods with a grazing geometry. Flags: ``grid_edge``, ``bump_adjacent``, ``grazing``
+        (most allowed periods are grazing transits, so the radius is a lower limit),
         ``possible_repeat``, ``no_star``, ``no_null`` (no usable random window, so no
         significance), ``secondary_phase`` (at phase 0.5 of a known
         transit, a possible secondary eclipse; ``secondary_of`` names it) and the auxiliary
@@ -236,6 +303,14 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
         result.update({'status': 'incomplete_transit', 't0': fit['t0'], 'duration_h': fit['duration'] * 24,
                        'depth_ppt': fit['depth'] * 1e3})
         return CharacterizedEvent(result, fit)
+    if options.periods_only:
+        fit['duration_err'] = period_inputs['duration_err']
+        period_columns, period_flags, period_status, periods, allowed = period_constraints(
+            time, flux, fit, star, period_inputs['beta'], exposure_days, cadence_days, options,
+            rng=None if seed is None else [seed, 2])
+        result.update({'t0': fit['t0'], 'duration_h': fit['duration'] * 24, 'depth_ppt': fit['depth'] * 1e3,
+                       **period_columns, 'period_status': period_status, 'period_flags': ';'.join(period_flags)})
+        return CharacterizedEvent(result, fit, periods, allowed)
     if auxiliary:
         # its own random stream, so adding the auxiliary series does not change the other results
         auxiliary_columns, auxiliary_flags = vet_auxiliary(
@@ -270,7 +345,6 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
                     'depth_err': errors['depth_err']})
     else:
         fit['depth_err'] = fit['depth_err'] * beta
-    depth_err_white = fit['search']['depth_err'][fit['search']['best']]
     result.update({'t0': fit['t0'], 't0_err': fit['t0_err'], 'duration_h': fit['duration'] * 24,
                    'duration_err_h': fit['duration_err'] * 24, 'depth_ppt': fit['depth'] * 1e3,
                    'depth_err_ppt': fit['depth_err'] * 1e3, 'depth_bias': errors['depth_bias'],
@@ -285,35 +359,13 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     if secondary is not None:
         flags.append('secondary_phase')
         result['secondary_of'] = secondary.name
-    periods, allowed = np.array([]), np.array([])
-    if star is not None and star.is_valid():
-        radius_err = np.nan_to_num(star.radius_err)
-        mass_err = np.nan_to_num(star.mass_err)
-        rp = star.radius * np.sqrt(fit['depth']) * stfit.R_SUN / stfit.R_EARTH
-        rp_err = rp * np.sqrt((radius_err / star.radius) ** 2 + (fit['depth_err'] / (2 * fit['depth'])) ** 2)
-        periods = stfit.sample_periods(fit['duration'], fit['duration_err'], fit['depth'], star.radius, radius_err,
-                                       star.mass, mass_err, b_max=options.b_max, n_samples=options.period_samples,
-                                       rng=rng)
-        roche = stfit.roche_period(star.mass, star.radius)
-        physical = periods >= roche
-        labels = np.full(len(periods), 'roche', dtype=object)
-        if np.any(physical):
-            epochs = stfit.epoch_grid_fits(time, flux, fit['duration'], exposure_days, cadence_days, fit['half_width'])
-            labels[physical] = stfit.classify_periods(periods[physical], fit['t0'], fit['depth'], depth_err_white,
-                                                      epochs, beta=beta)
-        allowed = periods[labels == 'single']
-        fractions = {f"f_{label}": float(np.mean(labels == label)) for label in ('roche', 'excluded', 'repeat', 'single')}
-        result.update({'star_radius': star.radius, 'star_radius_err': radius_err, 'star_mass': star.mass,
-                       'star_mass_err': mass_err, 'rp_earth': rp, 'rp_err_earth': rp_err, 'period_roche': roche,
-                       **fractions, **stfit.period_summary(allowed)})
-        if not np.any(physical):
-            result['status'] = 'roche'
-        elif len(allowed) == 0:
-            result['status'] = 'periodic' if fractions['f_repeat'] > 0 else 'excluded_by_data'
-        if fractions['f_repeat'] >= 0.01:
-            flags.append('possible_repeat')
-    else:
-        flags.append('no_star')
+    period_columns, period_flags, period_status, periods, allowed = period_constraints(
+        time, flux, fit, star, beta, exposure_days, cadence_days, options,
+        rng=None if seed is None else [seed, 2])
+    result.update(period_columns)
+    flags += period_flags
+    if period_status is not None:
+        result['status'] = period_status
     if result['status'] == 'candidate' and options.reject_morphology and morphology:
         result['status'] = 'morphology'
     if result['status'] == 'candidate' and (

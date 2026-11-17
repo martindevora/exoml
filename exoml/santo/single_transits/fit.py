@@ -517,18 +517,21 @@ def roche_period(star_mass, star_radius, planet_density=5500.0):
 
 
 def sample_periods(duration, duration_err, depth, star_radius, star_radius_err, star_mass, star_mass_err,
-                   b_max=0.9, n_samples=20000, rng=None):
+                   b_max=None, n_samples=20000, rng=None, return_impact=False):
     """
     Circular-orbit periods compatible with the transit duration.
 
     Uses ``T14 = P / pi * R* / a * sqrt((1 + k)^2 - b^2)`` with Kepler's third law, a
-    uniform impact parameter in ``[0, b_max]`` (isotropic orbits), ``k = sqrt(depth)`` and
-    Gaussian duration, stellar radius and stellar mass (truncated to positive values).
+    uniform impact parameter in ``[0, b_max]`` (isotropic orbits; ``b_max = 1 + k`` by
+    default, every transiting geometry including the grazing ones, ``b > 1 - k``),
+    ``k = sqrt(depth)`` and Gaussian duration, stellar radius and stellar mass (truncated to
+    positive values). For a grazing transit the depth underestimates ``k``, so its periods
+    are approximate.
 
     Returns
     -------
-    numpy.ndarray
-        Periods in days.
+    numpy.ndarray or (numpy.ndarray, numpy.ndarray)
+        Periods in days, and the impact parameters with ``return_impact``.
     """
     rng = np.random.default_rng(rng)
 
@@ -542,11 +545,13 @@ def sample_periods(duration, duration_err, depth, star_radius, star_radius_err, 
     durations = positive_normal(duration, duration_err) * SECONDS_PER_DAY
     radii = positive_normal(star_radius, star_radius_err) * R_SUN
     masses = positive_normal(star_mass, star_mass_err) * M_SUN
-    b = rng.uniform(0, b_max, n_samples)
     k = np.sqrt(max(depth, 0))
+    # b = 1 + k has a zero chord (infinite period): drawn from the open interval
+    b = rng.uniform(0, (1 + k) * (1 - 1e-9) if b_max is None else b_max, n_samples)
     chord = np.sqrt((1 + k) ** 2 - b ** 2)
     period_third = np.pi * durations / (radii * chord * (4 * np.pi ** 2 / (G * masses)) ** (1 / 3))
-    return period_third ** 3 / SECONDS_PER_DAY
+    periods = period_third ** 3 / SECONDS_PER_DAY
+    return (periods, b) if return_impact else periods
 
 
 def epoch_grid_fits(time, flux, duration, exposure_days, cadence_days, half_width, step=None, degree=2,

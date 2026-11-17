@@ -208,3 +208,31 @@ def test_a_dip_against_a_gap_is_an_incomplete_transit():
     result = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,
                                 star=StarParameters(1.0, 1.0, 0.05, 0.05), options=FAST, seed=1).result
     assert result['status'] == 'incomplete_transit'
+
+
+def test_a_short_transit_is_only_allowed_as_a_grazing_one():
+    time, flux = _light_curve()
+    # 1 h around the Sun: a central transit implies P ~ 0.2 d, which the 20 days of data exclude
+    t0, duration = 1510.0, 1 / 24
+    flux -= 5e-3 * box_fractions(time, [t0], [duration], CADENCE)[:, 0]
+    scores = _scores(time, t0, duration)
+    result = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,
+                                star=StarParameters(1.0, 1.0, 0.02, 0.02), options=FAST, seed=1).result
+    assert result['status'] == 'candidate' and result['f_grazing'] > 0.5 and 'grazing' in result['flags']
+    assert result['period'] > 10
+
+
+def test_periods_only_reproduces_the_full_characterization():
+    time, flux = _light_curve()
+    t0, duration = 1510.0, 3 / 24
+    flux -= 5e-3 * box_fractions(time, [t0], [duration], CADENCE)[:, 0]
+    scores = _scores(time, t0, duration)
+    arguments = (time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S)
+    star = StarParameters(1.0, 1.0, 0.05, 0.05)
+    full = characterize_event(*arguments, scores=scores, star=star, options=FAST, seed=1).result
+    only = characterize_event(*arguments, scores=scores, star=star, seed=1,
+                              options=CharacterizationOptions(period_samples=3000, periods_only=True),
+                              period_inputs={'duration_err': full['duration_err_h'] / 24, 'beta': full['beta']}).result
+    for column in ('rp_earth', 'f_roche', 'f_excluded', 'f_single', 'f_grazing', 'period', 'period_p16'):
+        assert only[column] == full[column] or (np.isnan(only[column]) and np.isnan(full[column]))
+    assert only['period_status'] is None and 'fap' not in only

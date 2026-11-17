@@ -278,7 +278,7 @@ def characterization_options(args):
                                    reject_morphology=args.reject_morphology, min_snr_red=args.min_snr_red,
                                    max_expected_false=args.max_expected_false,
                                    significance_only=args.significance_only,
-                                   auxiliary_only=args.auxiliary_only,
+                                   auxiliary_only=args.auxiliary_only, periods_only=args.periods_only,
                                    auxiliary_false_flag_rate=args.auxiliary_false_flag_rate)
 
 
@@ -288,7 +288,7 @@ def auxiliary_series(target_dir):
     return auxiliary_from_lc_data(pd.read_csv(lc_data_file)) if os.path.exists(lc_data_file) else None
 
 
-def fit_one_event(args, row, tois_df, other_t0s):
+def fit_one_event(args, row, tois_df, other_t0s, period_inputs=None):
     """Characterizes one kept event. Returns the candidates.csv row."""
     object_id = row['object_id']
     content, time_key, flux_key, _ = load_prediction_file(f"{args.lcs_dir}/{row['target_file']}")
@@ -301,7 +301,7 @@ def fit_one_event(args, row, tois_df, other_t0s):
                                        scores=scores, star=star_from_tois(tois),
                                        known_transits=known_transits_from_tois(tois), other_event_times=other_t0s,
                                        options=characterization_options(args), seed=event_seed(object_id, row['t0']),
-                                       auxiliary=auxiliary)
+                                       auxiliary=auxiliary, period_inputs=period_inputs)
     result = {'target_file': row['target_file'], 'object_id': object_id, 'max_score': row['max_score'],
               **characterized.result}
     if characterized.fit is not None:
@@ -314,10 +314,10 @@ def fit_one_event(args, row, tois_df, other_t0s):
                      snr_fixed=characterized.null['snr_fixed'])
         # a failed figure must not discard the measurement
         try:
-            if not args.significance_only and not args.auxiliary_only:
+            if not args.significance_only and not args.auxiliary_only and not args.periods_only:
                 plot_characterization(characterized, characterization_title(object_id, characterized),
                                       f"{prefix}_fit.png")
-            if auxiliary and not args.significance_only:
+            if auxiliary and not args.significance_only and not args.periods_only:
                 plot_auxiliary(time, flux, auxiliary, result, f"{prefix}_aux.png",
                                title=f"{object_id} T0={result['t0']:.4f} "
                                      f"{result.get('flags') or result.get('auxiliary_flags') or ''}")
@@ -329,6 +329,12 @@ def fit_one_event(args, row, tois_df, other_t0s):
     return result
 
 
+PERIOD_COLUMNS = ['star_radius', 'star_radius_err', 'star_mass', 'star_mass_err', 'rp_earth', 'rp_err_earth',
+                  'period_roche', 'f_roche', 'f_excluded', 'f_repeat', 'f_single', 'f_grazing', 'period', 'period_p2.5',
+                  'period_p16', 'period_p84', 'period_p97.5']
+# statuses decided by the period constraints, recomputed with --periods-only
+PERIOD_STATUSES = ['roche', 'excluded_by_data', 'periodic']
+PERIOD_FLAGS = ['possible_repeat', 'grazing', 'no_star']
 SIGNIFICANCE_COLUMNS = ['snr', 'beta', 'snr_red', 'p_value', 'fap', 'fap_upper', 'fap_gumbel', 'gev_shape',
                         'gev_loc', 'gev_scale', 'gev_beyond_endpoint', 'gumbel_rejected', 'expected_false', 'expected_false_empirical', 'n_trials', 'n_null']
 
@@ -341,7 +347,9 @@ def update_stage(args, selection_df, stats_df, tois_df):
     ``--auxiliary-only``. The event seeds are deterministic, so the null positions and the
     fit are the original ones. Resumable: rows that already have the values are skipped.
     """
-    if args.auxiliary_only:
+    if args.periods_only:
+        name, columns, done_column = 'periods', PERIOD_COLUMNS + ['periods_b_max'], 'periods_b_max'
+    elif args.auxiliary_only:
         name, columns, done_column = 'auxiliary', AUXILIARY_COLUMNS, 'centroids_x_shift'
     else:
         name, columns, done_column = 'significance', SIGNIFICANCE_COLUMNS, 'fap_upper'
@@ -353,7 +361,7 @@ def update_stage(args, selection_df, stats_df, tois_df):
     for column in columns:
         if column not in candidates_df:
             candidates_df[column] = np.nan
-    for column in ('gumbel_rejected', 'flags'):
+    for column in ('gumbel_rejected', 'flags', 'periods_b_max'):
         if column in candidates_df:
             candidates_df[column] = candidates_df[column].astype(object)
     todo = candidates_df.index[candidates_df['status'].isin(args.statuses) & candidates_df[done_column].isna()]
@@ -369,8 +377,10 @@ def update_stage(args, selection_df, stats_df, tois_df):
         logging.info(f"Update {done}/{len(todo)} {row['object_id']} t0={row['t0']}")
         other_t0s = stats_df.loc[(stats_df['target_file'] == row['target_file']) & (stats_df['type'] == 'fp')
                                  & (np.abs(stats_df['t0'] - row['t0']) > 1e-6), 't0'].to_numpy()
+        period_inputs = {'duration_err': candidate['duration_err_h'] / 24,
+                         'beta': candidate['beta'] if np.isfinite(candidate['beta']) else 1.0}
         try:
-            result = fit_one_event(args, row, tois_df, other_t0s)
+            result = fit_one_event(args, row, tois_df, other_t0s, period_inputs=period_inputs)
         except Exception:
             logging.exception(f"Error updating {row['object_id']} {row['t0']}")
             continue
@@ -379,6 +389,22 @@ def update_stage(args, selection_df, stats_df, tois_df):
                             f"{candidate['t0']}")
         for column in columns:
             candidates_df.at[index, column] = result.get(column, np.nan)
+        if args.periods_only:
+            candidates_df.at[index, 'periods_b_max'] = 'none' if args.b_max is None else args.b_max
+            flags = candidates_df.at[index, 'flags']
+            flags = [flag for flag in (flags.split(';') if isinstance(flags, str) and flags else [])
+                     if flag not in PERIOD_FLAGS]
+            flags += [flag for flag in result.get('period_flags', '').split(';') if flag]
+            candidates_df.at[index, 'flags'] = ';'.join(flags)
+            # the period status first, then the morphology rejection, as in characterize_event
+            if result.get('status') == 'incomplete_transit':
+                candidates_df.at[index, 'status'] = 'incomplete_transit'
+            elif result.get('period_status'):
+                candidates_df.at[index, 'status'] = result['period_status']
+            elif args.reject_morphology and 'bump_adjacent' in flags:
+                candidates_df.at[index, 'status'] = 'morphology'
+            else:
+                candidates_df.at[index, 'status'] = 'candidate'
         if args.auxiliary_only:
             flags = candidates_df.at[index, 'flags']
             flags = [flag for flag in (flags.split(';') if isinstance(flags, str) and flags else [])
@@ -426,7 +452,7 @@ def fit_stage(args):
         events_df = events_df.iloc[:args.limit]
     stats_df = pd.read_csv(f"{args.out_dir}/stats.csv")
     tois_df, _ = search_tois(args.tois)
-    if args.significance_only or args.auxiliary_only:
+    if args.significance_only or args.auxiliary_only or args.periods_only:
         update_stage(args, selection_df, stats_df, tois_df)
         return
     candidates_file = f"{args.out_dir}/candidates.csv"
@@ -491,7 +517,9 @@ def main():
     parser.add_argument('--null-positions', type=int, default=300)
     parser.add_argument('--injections', type=int, default=100)
     parser.add_argument('--period-samples', type=int, default=20000)
-    parser.add_argument('--b-max', type=float, default=0.9)
+    parser.add_argument('--b-max', type=float, default=None,
+                        help="Fit stage: maximum impact parameter of the period sampling (default 1 + k, grazing "
+                             "transits included).")
     parser.add_argument('--min-snr-red', type=float, help="Fit stage: optional cut on S/N / beta.")
     parser.add_argument('--keep-morphology', dest='reject_morphology', action='store_false',
                         help="Fit stage: keep as candidates the events flagged bump_adjacent (rejected by default "
@@ -501,6 +529,10 @@ def main():
     parser.add_argument('--plot', action='store_true', help="Plot light curve, scores and spectrum per target.")
     parser.add_argument('--resume', action='store_true',
                         help="Fit stage: keep the events already in candidates.csv and retry the errors.")
+    parser.add_argument('--periods-only', action='store_true',
+                        help="Fit stage: only recompute the radius, the periods and the statuses they decide (roche, "
+                             "excluded_by_data, periodic) of the events of candidates.csv with status in --statuses, "
+                             "with their duration error and beta.")
     parser.add_argument('--auxiliary-only', action='store_true',
                         help="Fit stage: only recompute the centroid, pointing and background checks (and their "
                              "flags) of the events of candidates.csv with status in --statuses.")
