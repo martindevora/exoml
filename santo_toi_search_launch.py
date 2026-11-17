@@ -49,7 +49,7 @@ import pandas as pd
 
 from exoml.santo.santo_predict_generator import load_prediction_file
 from exoml.santo.single_transits import CharacterizationOptions, StarParameters, characterize_event, \
-    duplicate_events, event_seed, \
+    duplicate_events, event_seed, AUXILIARY_FLAGS, \
     known_transits_from_tois, known_transits_mask, momentum_dump_times, select_event
 from exoml.santo.single_transits.plots import characterization_title, plot_characterization, plot_event, \
     plot_significance
@@ -276,7 +276,33 @@ def characterization_options(args):
                                    period_samples=args.period_samples, b_max=args.b_max,
                                    reject_morphology=args.reject_morphology, min_snr_red=args.min_snr_red,
                                    max_expected_false=args.max_expected_false,
-                                   significance_only=args.significance_only)
+                                   significance_only=args.significance_only,
+                                   auxiliary_only=args.auxiliary_only,
+                                   auxiliary_flag_sigma=args.auxiliary_flag_sigma)
+
+
+AUXILIARY_SERIES = ['centroids_x', 'centroids_y', 'motion_x', 'motion_y', 'background_flux']
+
+
+def auxiliary_series(target_dir):
+    """
+    SPOC centroid, pointing and background series of the target from the ``lc_data.csv``
+    written by the vet stage, ``{name: (time, values)}``; None when it is missing. The
+    background is divided by the median flux (relative units, like the depth).
+    """
+    lc_data_file = f"{target_dir}/lc_data.csv"
+    if not os.path.exists(lc_data_file):
+        return None
+    lc_data = pd.read_csv(lc_data_file)
+    series = {name: (lc_data['time'].to_numpy(), lc_data[name].to_numpy(dtype=float)) for name in AUXILIARY_SERIES
+              if name in lc_data}
+    median_flux = np.nanmedian(lc_data['flux']) if 'flux' in lc_data else np.nan
+    if 'background_flux' in series:
+        if np.isfinite(median_flux) and median_flux > 0:
+            series['background_flux'] = (series['background_flux'][0], series['background_flux'][1] / median_flux)
+        else:
+            del series['background_flux']
+    return series
 
 
 def fit_one_event(args, row, tois_df, other_t0s):
@@ -290,7 +316,8 @@ def fit_one_event(args, row, tois_df, other_t0s):
     characterized = characterize_event(time, flux, row['t0'], int(row['duration_points']), args.cadence,
                                        scores=scores, star=star_from_tois(tois),
                                        known_transits=known_transits_from_tois(tois), other_event_times=other_t0s,
-                                       options=characterization_options(args), seed=event_seed(object_id, row['t0']))
+                                       options=characterization_options(args), seed=event_seed(object_id, row['t0']),
+                                       auxiliary=auxiliary_series(f"{args.out_dir}/{object_id}"))
     result = {'target_file': row['target_file'], 'object_id': object_id, 'max_score': row['max_score'],
               **characterized.result}
     if characterized.fit is not None:
@@ -303,7 +330,7 @@ def fit_one_event(args, row, tois_df, other_t0s):
                      snr_fixed=characterized.null['snr_fixed'])
         # a failed figure must not discard the measurement
         try:
-            if not args.significance_only:
+            if not args.significance_only and not args.auxiliary_only:
                 plot_characterization(characterized, characterization_title(object_id, characterized),
                                       f"{prefix}_fit.png")
             if characterized.null is not None:
@@ -314,28 +341,37 @@ def fit_one_event(args, row, tois_df, other_t0s):
     return result
 
 
+AUXILIARY_COLUMNS = [f"{name}_{suffix}" for name in AUXILIARY_SERIES for suffix in ('shift', 'sigma')] + \
+    ['background_fraction']
 SIGNIFICANCE_COLUMNS = ['snr', 'beta', 'snr_red', 'p_value', 'fap', 'fap_upper', 'fap_gumbel', 'gev_shape',
                         'gev_loc', 'gev_scale', 'gev_beyond_endpoint', 'gumbel_rejected', 'expected_false', 'expected_false_empirical', 'n_trials', 'n_null']
 
 
-def significance_stage(args, selection_df, stats_df, tois_df):
+def update_stage(args, selection_df, stats_df, tois_df):
     """
-    Recomputes the significance (null search, GEV FAP) of the events of an existing
-    candidates.csv whose status is in ``--statuses``, keeping the rest of their columns.
-    The event seeds are deterministic, so the null positions and the fit are the original
-    ones. Resumable: rows that already have ``fap_upper`` are skipped.
+    Recomputes some columns of the events of an existing candidates.csv whose status is in
+    ``--statuses``, keeping the rest: the significance (null search, GEV FAP) with
+    ``--significance-only``, the auxiliary series checks (and their flags) with
+    ``--auxiliary-only``. The event seeds are deterministic, so the null positions and the
+    fit are the original ones. Resumable: rows that already have the values are skipped.
     """
+    if args.auxiliary_only:
+        name, columns, done_column = 'auxiliary', AUXILIARY_COLUMNS, 'centroids_x_shift'
+    else:
+        name, columns, done_column = 'significance', SIGNIFICANCE_COLUMNS, 'fap_upper'
     candidates_file = f"{args.out_dir}/candidates.csv"
     candidates_df = pd.read_csv(candidates_file)
-    backup = f"{args.out_dir}/candidates_before_significance.csv"
+    backup = f"{args.out_dir}/candidates_before_{name}.csv"
     if not os.path.exists(backup):
         shutil.copy(candidates_file, backup)
-    for column in SIGNIFICANCE_COLUMNS:
+    for column in columns:
         if column not in candidates_df:
             candidates_df[column] = np.nan
-    candidates_df['gumbel_rejected'] = candidates_df['gumbel_rejected'].astype(object)
-    todo = candidates_df.index[candidates_df['status'].isin(args.statuses) & candidates_df['fap_upper'].isna()]
-    logging.info(f"Significance of {len(todo)} events with status in {args.statuses}")
+    for column in ('gumbel_rejected', 'flags'):
+        if column in candidates_df:
+            candidates_df[column] = candidates_df[column].astype(object)
+    todo = candidates_df.index[candidates_df['status'].isin(args.statuses) & candidates_df[done_column].isna()]
+    logging.info(f"Updating the {name} of {len(todo)} events with status in {args.statuses}")
     for done, index in enumerate(todo, 1):
         candidate = candidates_df.loc[index]
         selected = selection_df.loc[(selection_df['target_file'] == candidate['target_file'])
@@ -344,19 +380,25 @@ def significance_stage(args, selection_df, stats_df, tois_df):
             logging.warning(f"{candidate['object_id']} {candidate['t0_santo']} not found in vetting_selection.csv")
             continue
         row = selected.iloc[0]
-        logging.info(f"Significance {done}/{len(todo)} {row['object_id']} t0={row['t0']}")
+        logging.info(f"Update {done}/{len(todo)} {row['object_id']} t0={row['t0']}")
         other_t0s = stats_df.loc[(stats_df['target_file'] == row['target_file']) & (stats_df['type'] == 'fp')
                                  & (np.abs(stats_df['t0'] - row['t0']) > 1e-6), 't0'].to_numpy()
         try:
             result = fit_one_event(args, row, tois_df, other_t0s)
         except Exception:
-            logging.exception(f"Error in the significance of {row['object_id']} {row['t0']}")
+            logging.exception(f"Error updating {row['object_id']} {row['t0']}")
             continue
         if abs(result.get('t0', np.nan) - candidate['t0']) > 1e-9:
             logging.warning(f"{row['object_id']} {row['t0']}: refit t0 {result.get('t0')} differs from "
                             f"{candidate['t0']}")
-        for column in SIGNIFICANCE_COLUMNS:
+        for column in columns:
             candidates_df.at[index, column] = result.get(column, np.nan)
+        if args.auxiliary_only:
+            flags = candidates_df.at[index, 'flags']
+            flags = [flag for flag in (flags.split(';') if isinstance(flags, str) and flags else [])
+                     if flag not in AUXILIARY_FLAGS.values()]
+            candidates_df.at[index, 'flags'] = ';'.join(
+                flags + [flag for flag in result.get('auxiliary_flags', '').split(';') if flag])
         candidates_df.to_csv(candidates_file, index=False)
     candidates_df.to_csv(candidates_file, index=False)
     return candidates_df
@@ -398,8 +440,8 @@ def fit_stage(args):
         events_df = events_df.iloc[:args.limit]
     stats_df = pd.read_csv(f"{args.out_dir}/stats.csv")
     tois_df, _ = search_tois(args.tois)
-    if args.significance_only:
-        significance_stage(args, selection_df, stats_df, tois_df)
+    if args.significance_only or args.auxiliary_only:
+        update_stage(args, selection_df, stats_df, tois_df)
         return
     candidates_file = f"{args.out_dir}/candidates.csv"
     done = {}
@@ -473,11 +515,16 @@ def main():
     parser.add_argument('--plot', action='store_true', help="Plot light curve, scores and spectrum per target.")
     parser.add_argument('--resume', action='store_true',
                         help="Fit stage: keep the events already in candidates.csv and retry the errors.")
+    parser.add_argument('--auxiliary-only', action='store_true',
+                        help="Fit stage: only recompute the centroid, pointing and background checks (and their "
+                             "flags) of the events of candidates.csv with status in --statuses.")
+    parser.add_argument('--auxiliary-flag-sigma', type=float, default=3.0,
+                        help="Fit stage: |sigma| of an auxiliary series change that flags the event.")
     parser.add_argument('--significance-only', action='store_true',
                         help="Fit stage: only recompute the significance (null search, GEV FAP) of the events "
                              "of the existing candidates.csv with a status in --statuses.")
     parser.add_argument('--statuses', nargs='+', default=['candidate'],
-                        help="Fit stage with --significance-only: statuses whose significance is recomputed.")
+                        help="Fit stage with --significance-only or --auxiliary-only: statuses of the events updated.")
     parser.add_argument('--network-timeout-s', type=float, default=300,
                         help="Vet stage: timeout of every network socket (MAST downloads).")
     parser.add_argument('--limit', type=int, help="Only process the first N files (predict) or FPs (vet).")

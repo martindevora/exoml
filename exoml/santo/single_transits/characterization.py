@@ -18,6 +18,12 @@ from exoml.santo.single_transits.ephemerides import close_to_known_transit, know
 from exoml.santo.single_transits.regions import score_extent
 from exoml.santo.single_transits.selection import default_max_gap_s
 
+AUXILIARY_FLAGS = {'centroids_x': 'centroid_shift', 'centroids_y': 'centroid_shift', 'motion_x': 'motion_event',
+                   'motion_y': 'motion_event', 'background_flux': 'background_event'}
+# series flagged only for changes of one sign: a background rise during the dip is the one that
+# can make it (subtracting too much background); a drop is what the dimming of the target
+# itself leaking into the background pixels produces
+AUXILIARY_SIGNS = {'background_flux': 1}
 STATUSES = ('candidate', 'known_transit', 'roche', 'excluded_by_data', 'periodic', 'morphology',
             'low_significance', 'fit_failed', 'duplicate')
 
@@ -61,6 +67,12 @@ class CharacterizationOptions:
     significance_only : bool
         Stop after the null search: the result has the fit and significance columns only
         (to recompute the significance of events already characterized).
+    auxiliary_only : bool
+        Stop after the auxiliary series checks: the result has the fit and auxiliary columns
+        only.
+    auxiliary_flag_sigma : float
+        ``|sigma|`` of an auxiliary series (see :func:`fit.auxiliary_signal`) above which the
+        event gets its flag (:data:`AUXILIARY_FLAGS`). Flags only: the status is not changed.
     """
     extent_threshold: float = 0.2
     min_max_duration_days: float = 0.0
@@ -74,6 +86,8 @@ class CharacterizationOptions:
     max_expected_false: float = None
     exposure_s: float = None
     significance_only: bool = False
+    auxiliary_only: bool = False
+    auxiliary_flag_sigma: float = 3.0
 
 
 @dataclass
@@ -135,7 +149,7 @@ def event_seed(*keys):
 
 
 def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, star=None, known_transits=(),
-                       other_event_times=(), options=None, seed=None):
+                       other_event_times=(), options=None, seed=None, auxiliary=None):
     """
     Characterizes one single-transit event.
 
@@ -162,6 +176,15 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     options : CharacterizationOptions, optional
     seed : int, optional
         Random seed (see :func:`event_seed`).
+    auxiliary : dict, optional
+        Auxiliary series of the same data, ``{name: (time, values)}`` (e.g. the SPOC
+        ``centroids_x``, ``centroids_y``, ``motion_x``, ``motion_y`` and ``background_flux``),
+        tested for a change during the event (:func:`fit.auxiliary_signal`). Gives the
+        ``<name>_shift`` and ``<name>_sigma`` columns and the flags of :data:`AUXILIARY_FLAGS`
+        (one-sided for :data:`AUXILIARY_SIGNS`). ``background_flux`` must be the background
+        in the aperture divided by the median flux of the target: its shift is then the
+        depth that the background change would produce, and ``background_fraction`` is that
+        over the event depth (about 1 when the background explains the dip).
 
     Returns
     -------
@@ -173,8 +196,11 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
         ``f_excluded``, ``f_repeat``, ``f_single``) and the summary of the allowed periods.
         ``null`` holds the null search arrays. Flags: ``grid_edge``, ``bump_adjacent``,
         ``possible_repeat``, ``no_star``, ``no_null`` (no usable random window, so no
-        significance) and ``secondary_phase`` (at phase 0.5 of a known
-        transit, a possible secondary eclipse; ``secondary_of`` names it).
+        significance), ``secondary_phase`` (at phase 0.5 of a known
+        transit, a possible secondary eclipse; ``secondary_of`` names it) and the auxiliary
+        series flags ``centroid_shift``, ``motion_event`` and ``background_event``. A
+        centroid shift is expected for a real transit too when other stars contribute flux to
+        the aperture, so it marks events to check, not false positives.
     """
     options = options or CharacterizationOptions()
     rng = np.random.default_rng(seed)
@@ -207,6 +233,33 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     if fit is None:
         result['status'] = 'fit_failed'
         return CharacterizedEvent(result)
+    auxiliary_columns, auxiliary_flags = {}, []
+    if auxiliary:
+        # its own random stream, so adding the auxiliary series does not change the other results
+        auxiliary_rng = np.random.default_rng(None if seed is None else [seed, 1])
+        for name, (series_time, series_values) in auxiliary.items():
+            series_time = np.asarray(series_time, dtype=float)
+            series_values = np.asarray(series_values, dtype=float)
+            series_valid = np.isfinite(series_time) & np.isfinite(series_values)
+            series_keep = series_valid & ~known_transits_mask(series_time, known_transits)
+            signal = stfit.auxiliary_signal(series_time[series_keep], series_values[series_keep], fit, exposure_days,
+                                            cadence_days, max_gap_days, n_positions=options.null_positions,
+                                            excluded_times=other_event_times, rng=auxiliary_rng,
+                                            usable_time=np.sort(series_time[series_valid]))
+            auxiliary_columns.update({f"{name}_shift": signal['shift'], f"{name}_sigma": signal['sigma']})
+            flag = AUXILIARY_FLAGS.get(name, f"{name}_event")
+            sigma = signal['sigma'] * AUXILIARY_SIGNS.get(name, 1)
+            significant = sigma > options.auxiliary_flag_sigma if name in AUXILIARY_SIGNS \
+                else abs(sigma) > options.auxiliary_flag_sigma
+            if significant and flag not in auxiliary_flags:
+                auxiliary_flags.append(flag)
+            if name == 'background_flux':
+                auxiliary_columns['background_fraction'] = signal['shift'] / fit['depth']
+        result.update(auxiliary_columns)
+        result['auxiliary_flags'] = ';'.join(auxiliary_flags)
+    if options.auxiliary_only:
+        result.update({'t0': fit['t0'], 'duration_h': fit['duration'] * 24, 'depth_ppt': fit['depth'] * 1e3})
+        return CharacterizedEvent(result, fit)
     null = stfit.null_distribution(time, flux, fit, exposure_days, cadence_days, max_gap_days,
                                    n_positions=options.null_positions, excluded_times=other_event_times, rng=rng,
                                    usable_time=usable_time)
@@ -238,6 +291,7 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     flags = (['grid_edge'] if fit['grid_edge'] else []) + morphology
     if significance['n_null'] == 0:
         flags.append('no_null')
+    flags += auxiliary_flags
     if secondary is not None:
         flags.append('secondary_phase')
         result['secondary_of'] = secondary.name

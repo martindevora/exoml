@@ -82,3 +82,35 @@ def test_events_fitted_to_the_same_transit_are_duplicates():
     scores = [0.6, 0.9, 0.7, 0.99, 0.8]
     # 10.0 and 10.02 are one transit (the higher score kept); 12.3 is 1.5 durations from 12.0
     assert list(duplicate_events(t0s, durations, scores)) == [1, -1, -1, -1, -1]
+
+
+def test_auxiliary_series_flag_a_centroid_shift_during_the_event():
+    time, flux = _light_curve()
+    t0, duration = 1510.0, 3 / 24
+    box = box_fractions(time, [t0], [duration], CADENCE)[:, 0]
+    flux -= 5e-3 * box
+    scores = _scores(time, t0, duration)
+    rng = np.random.default_rng(3)
+    centroids_x = 1000 + 0.002 * np.sin(2 * np.pi * time / 3) + rng.normal(0, 0.01, len(time)) + 0.02 * box
+    centroids_y = 800 + rng.normal(0, 0.01, len(time))
+    # relative background that rises by the depth: it explains the dip
+    background = 0.05 + rng.normal(0, 1e-3, len(time)) + 5e-3 * box
+    auxiliary = {'centroids_x': (time, centroids_x), 'centroids_y': (time, centroids_y),
+                 'background_flux': (time, background)}
+    arguments = (time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S)
+    options = dict(scores=scores, star=StarParameters(1.0, 1.0, 0.05, 0.05), options=FAST, seed=1)
+    with_auxiliary = characterize_event(*arguments, auxiliary=auxiliary, **options).result
+    without = characterize_event(*arguments, **options).result
+    assert with_auxiliary['centroids_x_sigma'] > 5 and abs(with_auxiliary['centroids_x_shift'] - 0.02) < 0.01
+    assert abs(with_auxiliary['centroids_y_sigma']) < 3 and with_auxiliary['background_flux_sigma'] > 5
+    assert abs(with_auxiliary['background_fraction'] - 1) < 0.3
+    assert 'centroid_shift' in with_auxiliary['flags'] and 'background_event' in with_auxiliary['flags']
+    # a background drop (the target dimming in the background pixels) is not flagged
+    falling = {**auxiliary, 'background_flux': (time, 0.05 + rng.normal(0, 1e-3, len(time)) - 5e-3 * box)}
+    assert 'background_event' not in characterize_event(*arguments, auxiliary=falling, **options).result['flags']
+    # the auxiliary series use their own random stream: the other results do not change
+    for column in ('t0', 'snr', 'snr_red', 'fap_upper', 'depth_err_ppt', 'period'):
+        assert with_auxiliary[column] == without[column]
+    only = characterize_event(*arguments, auxiliary=auxiliary, **{**options, 'options': CharacterizationOptions(
+        null_positions=60, auxiliary_only=True)}).result
+    assert only['centroids_x_shift'] == with_auxiliary['centroids_x_shift'] and 'fap_upper' not in only

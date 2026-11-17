@@ -399,6 +399,65 @@ def false_alarm_statistics(event_snr, null, usable_days, duration_guess, bootstr
             'expected_false_empirical': p_value * n_trials, 'n_trials': n_trials, 'beta': beta, 'n_null': n}
 
 
+def fixed_box_amplitude(time, values, center, duration, half_width, exposure_days, degree=2, min_in_cadences=3):
+    """
+    Amplitude of a box of fixed mid-time and duration fitted jointly with a polynomial
+    baseline to ``values`` within ``half_width`` of ``center`` (negative for a dip), in the
+    units of ``values``. NaN when the window has not enough data.
+    """
+    window = np.abs(time - center) <= half_width
+    tw, vw = time[window], values[window]
+    if len(tw) < degree + 5:
+        return np.nan
+    box = box_fractions(tw, [center], [duration], exposure_days)[:, 0]
+    if np.sum(box) < min_in_cadences:
+        return np.nan
+    design = np.column_stack([np.vander((tw - center) / half_width, degree + 1), box])
+    coefficients, *_ = np.linalg.lstsq(design, vw - np.median(vw), rcond=None)
+    return float(coefficients[-1])
+
+
+def auxiliary_signal(time, values, fit, exposure_days, cadence_days, max_gap_days, n_positions=300, degree=2,
+                     excluded_times=(), rng=None, usable_time=None):
+    """
+    Whether an auxiliary series (centroid, pointing or background) changes during the event.
+
+    The box of the event (fitted ``t0`` and duration) is fitted with a polynomial baseline
+    to the series (:func:`fixed_box_amplitude`) at the event and at random positions of
+    the same series, the same null test as the flux (``usable_time`` as in
+    :func:`random_positions`: the series times before masking known transits). ``sigma`` is the event amplitude over
+    the robust scatter of the null amplitudes, so it already includes the red noise of the
+    series; it is signed (the direction of a centroid shift).
+
+    Returns
+    -------
+    dict
+        ``shift`` (amplitude in the units of the series), ``sigma`` and ``n_null``.
+    """
+    time = np.asarray(time, dtype=float)
+    values = np.asarray(values, dtype=float)
+    valid = np.isfinite(time) & np.isfinite(values)
+    time, values = time[valid], values[valid]
+    order = np.argsort(time)
+    time, values = time[order], values[order]
+    empty = {'shift': np.nan, 'sigma': np.nan, 'n_null': 0}
+    if len(time) < degree + 5:
+        return empty
+    shift = fixed_box_amplitude(time, values, fit['t0'], fit['duration'], fit['half_width'], exposure_days, degree)
+    if not np.isfinite(shift):
+        return empty
+    positions = random_positions(time, fit['half_width'], cadence_days, max_gap_days, n_positions,
+                                 np.concatenate([[fit['t0']], np.asarray(excluded_times, dtype=float)]), rng,
+                                 usable_time)
+    nulls = np.array([fixed_box_amplitude(time, values, center, fit['duration'], fit['half_width'], exposure_days,
+                                          degree) for center in positions])
+    nulls = nulls[np.isfinite(nulls)]
+    scatter = _robust_std(nulls)
+    if len(nulls) < MIN_NULL_FIT or not scatter > 0:
+        return {'shift': shift, 'sigma': np.nan, 'n_null': len(nulls)}
+    return {'shift': shift, 'sigma': shift / scatter, 'n_null': len(nulls)}
+
+
 def roche_period(star_mass, star_radius, planet_density=5500.0):
     """
     Orbital period in days at the fluid Roche limit ``a = 2.44 R* (rho* / rho_p)^(1/3)``.
