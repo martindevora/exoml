@@ -58,6 +58,9 @@ class CharacterizationOptions:
         Optional significance cuts (``status = 'low_significance'``).
     exposure_s : float or None
         Exposure time; the cadence when ``None``.
+    significance_only : bool
+        Stop after the null search: the result has the fit and significance columns only
+        (to recompute the significance of events already characterized).
     """
     extent_threshold: float = 0.2
     min_max_duration_days: float = 0.0
@@ -70,6 +73,7 @@ class CharacterizationOptions:
     min_snr_red: float = None
     max_expected_false: float = None
     exposure_s: float = None
+    significance_only: bool = False
 
 
 @dataclass
@@ -79,6 +83,7 @@ class CharacterizedEvent:
     fit: dict = None
     periods: np.ndarray = field(default_factory=lambda: np.array([]))
     allowed_periods: np.ndarray = field(default_factory=lambda: np.array([]))
+    null: dict = None
 
 
 def event_seed(*keys):
@@ -120,12 +125,13 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     CharacterizedEvent
         ``result`` holds ``status`` (one of :data:`STATUSES`), ``flags`` and the measured
         values: ``t0``, ``duration_h``, ``depth_ppt`` with errors, ``snr``, ``beta``,
-        ``snr_red``, ``p_value``, ``expected_false``, the morphology metrics, ``rp_earth``,
-        the period fractions (``f_roche``, ``f_excluded``, ``f_repeat``, ``f_single``) and
-        the summary of the allowed periods. Flags: ``grid_edge``, ``bump_adjacent``,
+        ``snr_red``, ``p_value``, ``fap``, ``fap_upper``, ``fap_gumbel``, ``expected_false``, ``n_trials``,
+        the morphology metrics, ``rp_earth``, the period fractions (``f_roche``,
+        ``f_excluded``, ``f_repeat``, ``f_single``) and the summary of the allowed periods.
+        ``null`` holds the null search arrays. Flags: ``grid_edge``, ``bump_adjacent``,
         ``possible_repeat``, ``no_star``, ``no_null`` (no usable random window, so no
-        significance) and ``secondary_phase`` (at phase 0.5 of a known transit, a possible
-        secondary eclipse; ``secondary_of`` names it).
+        significance) and ``secondary_phase`` (at phase 0.5 of a known
+        transit, a possible secondary eclipse; ``secondary_of`` names it).
     """
     options = options or CharacterizationOptions()
     rng = np.random.default_rng(seed)
@@ -161,8 +167,15 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     null = stfit.null_distribution(time, flux, fit, exposure_days, cadence_days, max_gap_days,
                                    n_positions=options.null_positions, excluded_times=other_event_times, rng=rng,
                                    usable_time=usable_time)
-    significance = stfit.false_alarm_statistics(fit['snr'], null, len(time) * cadence_days, duration_guess)
+    significance = stfit.false_alarm_statistics(fit['snr'], null, len(time) * cadence_days, duration_guess,
+                                                rng=seed)
     beta = significance['beta'] if np.isfinite(significance['beta']) else 1.0
+    significance_columns = {'snr': fit['snr'], 'beta': beta, 'snr_red': fit['snr'] / beta,
+                            **{key: value for key, value in significance.items() if key != 'beta'}}
+    if options.significance_only:
+        result.update({'t0': fit['t0'], 'duration_h': fit['duration'] * 24, 'depth_ppt': fit['depth'] * 1e3,
+                       **significance_columns})
+        return CharacterizedEvent(result, fit, null=null)
     errors = stfit.injection_recovery(time, flux, fit, exposure_days, cadence_days, max_gap_days,
                                       n_injections=options.injections, excluded_times=other_event_times, rng=rng,
                                       usable_time=usable_time)
@@ -175,9 +188,7 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     result.update({'t0': fit['t0'], 't0_err': fit['t0_err'], 'duration_h': fit['duration'] * 24,
                    'duration_err_h': fit['duration_err'] * 24, 'depth_ppt': fit['depth'] * 1e3,
                    'depth_err_ppt': fit['depth_err'] * 1e3, 'depth_bias': errors['depth_bias'],
-                   'n_injections': errors['n_injections'], 'snr': fit['snr'], 'beta': beta,
-                   'snr_red': fit['snr'] / beta, 'p_value': significance['p_value'],
-                   'expected_false': significance['expected_false'], 'n_null': significance['n_null']})
+                   'n_injections': errors['n_injections'], **significance_columns})
     alternatives = stfit.alternative_models(time, flux, fit, exposure_days, cadence_days, beta=beta)
     result.update(alternatives)
     morphology = stfit.morphology_flags(alternatives)
@@ -223,4 +234,4 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
             or (options.max_expected_false is not None and result['expected_false'] > options.max_expected_false)):
         result['status'] = 'low_significance'
     result['flags'] = ';'.join(flags)
-    return CharacterizedEvent(result, fit, periods, allowed)
+    return CharacterizedEvent(result, fit, periods, allowed, null)

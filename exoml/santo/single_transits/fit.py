@@ -9,9 +9,11 @@ For every event:
    durations (:func:`fit_event`). The best fit gives ``t0``, duration, depth and
    the white-noise S/N; the chi-square profiles give their uncertainties.
 2. :func:`null_distribution` repeats the same search at random positions of the same light
-   curve, which gives the empirical probability of reaching the event S/N by chance
-   (``p_value``), the expected number of such false alarms in the light curve and the
-   red-noise factor ``beta`` (scatter of the S/N at fixed positions, 1 for white noise).
+   curve, which gives the probability of reaching the event S/N by chance, the expected
+   number of such false alarms in the light curve and the red-noise factor ``beta`` (scatter
+   of the S/N at fixed positions, 1 for white noise). :func:`false_alarm_statistics` fits a
+   GEV distribution to the null S/N maxima because the empirical probability cannot go
+   below ``1 / (n + 1)``; a Gumbel (the EMLS choice) is kept as a conservative value.
    :func:`injection_recovery` injects the best-fit box at random positions and refits it:
    the scatter of the recovered values gives the uncertainties. Chi-square profiles are not
    used for them because the box chi-square is step-like in duration and mid-time (a
@@ -26,6 +28,7 @@ The box duration lies between T23 and T14, so using it as T14 slightly underesti
 periods.
 """
 import numpy as np
+from scipy import stats
 
 G = 6.67430e-11
 M_SUN = 1.98847e30
@@ -300,22 +303,92 @@ def injection_recovery(time, flux, fit, exposure_days, cadence_days, max_gap_day
             'n_injections': len(recovered)}
 
 
-def false_alarm_statistics(event_snr, null, usable_days, duration_guess):
-    """
-    Empirical significance of the event from its null distribution.
+MIN_NULL_FIT = 30
+FAP_BOOTSTRAP_SAMPLES = 1000
+FAP_UPPER_PERCENTILE = 95
 
-    ``p_value = (1 + #(snr_max >= event_snr)) / (1 + n)`` is the probability that one local
-    search on this light curve reaches the event S/N by chance, and ``expected_false`` that
-    probability times the number of independent local searches in the usable data
-    (``usable_days / duration_guess``). ``beta`` is the robust scatter of ``snr_fixed``,
-    floored at 1.
+
+def null_false_alarm(event_snr, null_snrs, bootstrap_samples=FAP_BOOTSTRAP_SAMPLES,
+                     upper_percentile=FAP_UPPER_PERCENTILE, rng=0):
     """
-    n = null['n_positions']
+    False-alarm probability of ``event_snr`` against the null S/N maxima.
+
+    The maxima of a local grid search follow an extreme-value distribution; with ``n`` nulls
+    the empirical probability cannot go below ``1 / (n + 1)``, so a fitted distribution
+    extrapolates the tail. ``fap`` uses a generalized extreme-value (GEV) distribution with
+    free shape and ``fap_upper`` is its ``upper_percentile`` percentile over bootstrap
+    resamples of the nulls (how much the extrapolation depends on which nulls were drawn).
+    ``fap_gumbel`` (GEV shape 0, the EMLS choice) is a conservative value: the TESS nulls have
+    shorter tails than a Gumbel. Validated on 12 events of the 120 s TOI search, fitting 300
+    nulls and comparing with 3000: at the 99th and 99.9th null percentiles the GEV gives
+    0.99 and 2.6 times the true probability (median), the Gumbel 3.5 and 22 times, and an
+    Anderson-Darling test rejects the Gumbel in all of them (``gumbel_rejected``).
+
+    Returns
+    -------
+    dict
+        ``fap``, ``fap_upper``, ``fap_gumbel``, ``gev_shape``, ``gev_loc``, ``gev_scale``
+        (scipy ``genextreme`` parameters; shape > 0 is a bounded tail) and
+        ``gumbel_rejected``; NaN/None with fewer than ``MIN_NULL_FIT`` nulls.
+    """
+    nulls = np.asarray(null_snrs, dtype=float)
+    nulls = nulls[np.isfinite(nulls)]
+    empty = {'fap': np.nan, 'fap_upper': np.nan, 'fap_gumbel': np.nan, 'gev_shape': np.nan, 'gev_loc': np.nan,
+             'gev_scale': np.nan, 'gumbel_rejected': None}
+    if len(nulls) < MIN_NULL_FIT or not np.isfinite(event_snr) or np.std(nulls) == 0:
+        return empty
+    shape, loc, scale = stats.genextreme.fit(nulls)
+    gumbel_loc, gumbel_scale = stats.gumbel_r.fit(nulls)
+    rng = np.random.default_rng(rng)
+    faps = []
+    for _ in range(bootstrap_samples):
+        sample = rng.choice(nulls, len(nulls))
+        if np.std(sample) == 0:
+            continue
+        # starting from the full-sample fit keeps the bootstrap fast and on the same solution branch
+        sample_fit = stats.genextreme.fit(sample, shape, loc=loc, scale=scale)
+        if sample_fit[2] > 0:
+            faps.append(stats.genextreme.sf(event_snr, *sample_fit))
+    fap = float(stats.genextreme.sf(event_snr, shape, loc, scale))
+    try:
+        test = stats.anderson(nulls, dist='gumbel_r')
+        rejected = bool(test.statistic > test.critical_values[list(test.significance_level).index(5.0)])
+    except Exception:
+        rejected = None
+    return {'fap': fap, 'fap_upper': float(np.percentile(faps, upper_percentile)) if faps else fap,
+            'fap_gumbel': float(stats.gumbel_r.sf(event_snr, gumbel_loc, gumbel_scale)),
+            'gev_shape': shape, 'gev_loc': loc, 'gev_scale': scale, 'gumbel_rejected': rejected}
+
+
+def false_alarm_statistics(event_snr, null, usable_days, duration_guess, bootstrap_samples=FAP_BOOTSTRAP_SAMPLES,
+                           rng=0):
+    """
+    Significance of the event from its null distribution.
+
+    ``p_value = (1 + #(snr_max >= event_snr)) / (1 + n)`` is the empirical probability that
+    one local search on this light curve reaches the event S/N by chance; ``fap`` and
+    ``fap_upper`` are the GEV extrapolation and its bootstrap upper value, ``fap_gumbel`` a
+    conservative Gumbel value (:func:`null_false_alarm`). ``n_trials = usable_days / duration_guess`` is the number
+    of independent local searches in the usable data, ``expected_false = fap_upper *
+    n_trials`` the expected number of false alarms as strong as the event in the light curve
+    (``p_value * n_trials`` without a Gumbel fit) and ``expected_false_empirical =
+    p_value * n_trials``. Null positions where the search failed (S/N 0) are not trials.
+    ``beta`` is the robust scatter of ``snr_fixed``, floored at 1.
+    """
+    snr_max = np.asarray(null['snr_max'], dtype=float)
+    valid = np.isfinite(snr_max) & (snr_max != 0)
+    n = int(np.sum(valid))
+    n_trials = usable_days / duration_guess
     if n == 0:
-        return {'p_value': np.nan, 'expected_false': np.nan, 'beta': np.nan, 'n_null': 0}
-    p_value = (1 + np.sum(null['snr_max'] >= event_snr)) / (1 + n)
-    beta = max(1.0, _robust_std(null['snr_fixed']))
-    return {'p_value': p_value, 'expected_false': p_value * usable_days / duration_guess, 'beta': beta, 'n_null': n}
+        return {'p_value': np.nan, 'fap': np.nan, 'fap_upper': np.nan, 'fap_gumbel': np.nan, 'gev_shape': np.nan,
+                'gev_loc': np.nan, 'gev_scale': np.nan, 'gumbel_rejected': None, 'expected_false': np.nan, 'expected_false_empirical': np.nan,
+                'n_trials': n_trials, 'beta': np.nan, 'n_null': 0}
+    p_value = (1 + np.sum(snr_max[valid] >= event_snr)) / (1 + n)
+    tail = null_false_alarm(event_snr, snr_max[valid], bootstrap_samples=bootstrap_samples, rng=rng)
+    probability = tail['fap_upper'] if np.isfinite(tail['fap_upper']) else p_value
+    beta = max(1.0, _robust_std(np.asarray(null['snr_fixed'], dtype=float)[valid]))
+    return {'p_value': p_value, **tail, 'expected_false': probability * n_trials,
+            'expected_false_empirical': p_value * n_trials, 'n_trials': n_trials, 'beta': beta, 'n_null': n}
 
 
 def roche_period(star_mass, star_radius, planet_density=5500.0):

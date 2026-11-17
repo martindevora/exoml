@@ -106,3 +106,41 @@ def test_alternative_models_tell_transits_from_steps_and_bump_dips():
     bumped -= 2e-3 * box_fractions(time, [10.0], [duration], CADENCE)[:, 0]
     bump_fit = fit_event(time, bumped, 10.0, duration, CADENCE, CADENCE)
     assert 'bump_adjacent' in morphology_flags(alternative_models(time, bumped, bump_fit, CADENCE, CADENCE))
+
+
+def test_null_false_alarm_extrapolates_below_the_empirical_floor():
+    from exoml.santo.single_transits.fit import null_false_alarm
+    rng = np.random.default_rng(0)
+    nulls = rng.gumbel(4.0, 0.5, 300)
+    far = null_false_alarm(9.0, nulls, bootstrap_samples=200)
+    exact = -np.expm1(-np.exp(-(9.0 - 4.0) / 0.5))  # Gumbel survival function
+    assert far['fap'] < 1 / 301 and far['fap_upper'] >= far['fap']
+    assert 1 / 10 < far['fap_gumbel'] / exact < 10
+    assert far['gumbel_rejected'] is False
+    typical = null_false_alarm(4.0, nulls, bootstrap_samples=200)
+    assert abs(typical['fap'] - np.mean(nulls >= 4.0)) < 0.08
+    assert np.isnan(null_false_alarm(9.0, nulls[:10])['fap'])
+
+
+def test_gev_follows_a_short_tail_that_the_gumbel_overestimates():
+    from scipy import stats
+    from exoml.santo.single_transits.fit import null_false_alarm
+    shape = 0.2  # bounded tail, like the TESS nulls
+    snr = stats.genextreme.isf(1e-3, shape, loc=3.0, scale=0.4)
+    for seed in range(3):
+        nulls = stats.genextreme.rvs(shape, loc=3.0, scale=0.4, size=300, random_state=seed)
+        far = null_false_alarm(snr, nulls, bootstrap_samples=200)
+        # the point GEV value is unstable past the largest null; the bootstrap upper value is not
+        assert 0.3 < far['fap_upper'] / 1e-3 < 5 and far['fap_gumbel'] > 3 * far['fap_upper']
+
+
+def test_false_alarm_statistics_ignore_failed_null_searches():
+    from exoml.santo.single_transits.fit import false_alarm_statistics
+    rng = np.random.default_rng(1)
+    snr_max = np.r_[rng.gumbel(4.0, 0.5, 100), np.zeros(50)]
+    null = {'snr_max': snr_max, 'snr_fixed': np.r_[rng.normal(0, 1.2, 100), np.zeros(50)], 'n_positions': 150}
+    significance = false_alarm_statistics(6.0, null, usable_days=20, duration_guess=0.1, bootstrap_samples=100)
+    assert significance['n_null'] == 100 and significance['n_trials'] == 200
+    assert significance['expected_false'] == significance['fap_upper'] * 200
+    assert significance['expected_false_empirical'] == significance['p_value'] * 200
+    assert 1.0 < significance['beta'] < 1.5

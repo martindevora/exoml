@@ -1,7 +1,16 @@
 """
 Plots of SANTO single-transit events.
+
+The significance figure follows the EMLS null-distribution figure of SHERLOCK (same colours
+and line styles: noise in reddish purple, the event in vermillion).
 """
 import numpy as np
+
+NOISE_COLOR = '#CC79A7'
+MODEL_COLOR = '#D55E00'
+REFERENCE_COLOR = '0.25'
+THRESHOLD_STYLE = '-.'
+REFERENCE_STYLE = ':'
 
 
 def plot_event(time, flux, min_index, max_index, it_start, it_end, title, file, figsize=(14, 7)):
@@ -27,8 +36,59 @@ def plot_event(time, flux, min_index, max_index, it_start, it_end, title, file, 
 def characterization_title(name, characterized):
     result = characterized.result
     return (f"{name} T0={result['t0']:.4f} T14={result['duration_h']:.2f} h depth={result['depth_ppt']:.2f} ppt "
-            f"S/N={result['snr']:.1f} S/N_red={result['snr_red']:.1f} p={result['p_value']:.3f} "
-            f"status={result['status']}")
+            f"S/N={result['snr']:.1f} S/N_red={result['snr_red']:.1f} FAP={result.get('fap_upper', np.nan):.2g} "
+            f"N_false={result.get('expected_false', np.nan):.2g} status={result['status']}")
+
+
+def plot_significance(snr_max, result, file, title=None, expected_false_threshold=None):
+    """
+    Null S/N maxima of an event with their GEV fit (and the conservative Gumbel), the event
+    S/N and, optionally, the S/N that gives ``expected_false_threshold`` false alarms in the
+    light curve.
+
+    ``result`` is a ``CharacterizedEvent.result`` (``snr``, ``gev_shape``, ``gev_loc``,
+    ``gev_scale``, ``fap``, ``fap_upper``, ``fap_gumbel``, ``p_value``, ``expected_false``,
+    ``n_trials``).
+    """
+    import matplotlib.pyplot as plt
+    from scipy import stats
+    nulls = np.asarray(snr_max, dtype=float)
+    nulls = nulls[np.isfinite(nulls) & (nulls != 0)]
+    if len(nulls) == 0:
+        return
+    snr = result['snr']
+    gev = tuple(result.get(key, np.nan) for key in ('gev_shape', 'gev_loc', 'gev_scale'))
+    fitted = all(np.isfinite(gev)) and gev[2] > 0
+    threshold_snr = np.nan
+    if fitted and expected_false_threshold is not None and result.get('n_trials', 0) > 0:
+        threshold_snr = stats.genextreme.isf(min(expected_false_threshold / result['n_trials'], 1.0), *gev)
+    upper = np.nanmax([snr, threshold_snr, np.max(nulls)]) * 1.1
+    lower = np.min(nulls) - 0.1 * (upper - np.min(nulls))
+    fig, ax = plt.subplots(figsize=(9, 6))
+    ax.hist(nulls, bins=20, density=True, color=NOISE_COLOR, alpha=0.35, edgecolor=NOISE_COLOR, linewidth=1,
+            label=f"S/N of {len(nulls)} null searches")
+    if fitted:
+        grid = np.linspace(lower, upper, 400)
+        ax.plot(grid, stats.genextreme.pdf(grid, *gev), color=NOISE_COLOR, linewidth=3, label="GEV fit")
+        ax.plot(grid, stats.gumbel_r.pdf(grid, *stats.gumbel_r.fit(nulls)), color=NOISE_COLOR, linewidth=2,
+                linestyle='--', label="Gumbel fit (conservative)")
+    if np.isfinite(threshold_snr):
+        ax.axvline(threshold_snr, color=NOISE_COLOR, linestyle=THRESHOLD_STYLE, linewidth=2.5,
+                   label=f"S/N for {expected_false_threshold:g} false alarms (GEV fit): {threshold_snr:.1f}")
+    ax.axvline(np.max(nulls), color=REFERENCE_COLOR, linestyle=REFERENCE_STYLE, linewidth=2.5,
+               label=f"Largest null: {np.max(nulls):.1f}")
+    ax.axvline(snr, color=MODEL_COLOR, linewidth=3.5, label=f"Event: S/N {snr:.1f}")
+    ax.set_xlim(lower, upper)
+    ax.set_xlabel("S/N")
+    ax.set_ylabel("Probability density")
+    ax.set_title(title or (f"FAP {result.get('fap', np.nan):.2g} (bootstrap upper {result.get('fap_upper', np.nan):.2g}, "
+                           f"Gumbel {result.get('fap_gumbel', np.nan):.2g}, empirical {result.get('p_value', np.nan):.2g})"
+                           f"\n{result.get('expected_false', np.nan):.2g} false alarms expected in "
+                           f"{result.get('n_trials', np.nan):.0f} trials"), fontsize=11)
+    ax.legend(fontsize=9)
+    fig.tight_layout()
+    plt.savefig(file, bbox_inches='tight')
+    plt.close(fig)
 
 
 def plot_characterization(characterized, title, file):
