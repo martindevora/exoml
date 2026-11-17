@@ -161,7 +161,10 @@ def build_target(object_id, sector, cadence, target_dir, cache_dir, attempts=3):
 
 
 def vet_stage(args):
+    import socket
     from watson.watson import Watson, SingleTransitProcessInput
+    # a connection that dies silently (e.g. after the machine sleeps) must fail and be retried, not hang forever
+    socket.setdefaulttimeout(args.network_timeout_s)
     stats_df = pd.read_csv(f"{args.out_dir}/stats.csv")
     fp_df = stats_df.loc[stats_df['type'] == 'fp'].copy()
     if args.limit is not None:
@@ -365,6 +368,8 @@ def main():
     parser.add_argument('--max-expected-false', type=float,
                         help="Fit stage: optional cut on the expected false alarms in the light curve.")
     parser.add_argument('--plot', action='store_true', help="Plot light curve, scores and spectrum per target.")
+    parser.add_argument('--network-timeout-s', type=float, default=300,
+                        help="Vet stage: timeout of every network socket (MAST downloads).")
     parser.add_argument('--limit', type=int, help="Only process the first N files (predict) or FPs (vet).")
     args = parser.parse_args()
     if os.path.abspath(args.out_dir) == os.path.abspath(args.lcs_dir):
