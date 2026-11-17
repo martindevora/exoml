@@ -313,7 +313,7 @@ def fit_one_event(args, row, tois_df, other_t0s):
 
 
 SIGNIFICANCE_COLUMNS = ['snr', 'beta', 'snr_red', 'p_value', 'fap', 'fap_upper', 'fap_gumbel', 'gev_shape',
-                        'gev_loc', 'gev_scale', 'gumbel_rejected', 'expected_false', 'expected_false_empirical', 'n_trials', 'n_null']
+                        'gev_loc', 'gev_scale', 'gev_beyond_endpoint', 'gumbel_rejected', 'expected_false', 'expected_false_empirical', 'n_trials', 'n_null']
 
 
 def significance_stage(args, selection_df, stats_df, tois_df):

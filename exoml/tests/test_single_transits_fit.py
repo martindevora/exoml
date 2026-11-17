@@ -132,6 +132,18 @@ def test_gev_follows_a_short_tail_that_the_gumbel_overestimates():
         far = null_false_alarm(snr, nulls, bootstrap_samples=200)
         # the point GEV value is unstable past the largest null; the bootstrap upper value is not
         assert 0.3 < far['fap_upper'] / 1e-3 < 5 and far['fap_gumbel'] > 3 * far['fap_upper']
+        assert not far['gev_beyond_endpoint']
+
+
+def test_events_beyond_a_bounded_gev_get_the_gumbel_value():
+    from scipy import stats
+    from exoml.santo.single_transits.fit import null_false_alarm
+    nulls = stats.genextreme.rvs(0.3, loc=3.0, scale=0.4, size=300, random_state=0)
+    shape, loc, scale = stats.genextreme.fit(nulls)
+    assert shape > 0
+    far = null_false_alarm(loc + 1.5 * scale / shape, nulls, bootstrap_samples=100)
+    assert far['gev_beyond_endpoint'] and far['fap'] == 0
+    assert far['fap_upper'] == far['fap_gumbel'] > 0
 
 
 def test_false_alarm_statistics_ignore_failed_null_searches():

@@ -81,7 +81,8 @@ def plot_significance(snr_max, result, file, title=None, expected_false_threshol
     ax.set_xlim(lower, upper)
     ax.set_xlabel("S/N")
     ax.set_ylabel("Probability density")
-    ax.set_title(title or (f"FAP {result.get('fap', np.nan):.2g} (bootstrap upper {result.get('fap_upper', np.nan):.2g}, "
+    upper_label = "Gumbel, beyond the GEV endpoint" if result.get('gev_beyond_endpoint') else "bootstrap upper"
+    ax.set_title(title or (f"FAP {result.get('fap', np.nan):.2g} ({upper_label} {result.get('fap_upper', np.nan):.2g}, "
                            f"Gumbel {result.get('fap_gumbel', np.nan):.2g}, empirical {result.get('p_value', np.nan):.2g})"
                            f"\n{result.get('expected_false', np.nan):.2g} false alarms expected in "
                            f"{result.get('n_trials', np.nan):.0f} trials"), fontsize=11)

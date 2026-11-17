@@ -328,13 +328,15 @@ def null_false_alarm(event_snr, null_snrs, bootstrap_samples=FAP_BOOTSTRAP_SAMPL
     -------
     dict
         ``fap``, ``fap_upper``, ``fap_gumbel``, ``gev_shape``, ``gev_loc``, ``gev_scale``
-        (scipy ``genextreme`` parameters; shape > 0 is a bounded tail) and
-        ``gumbel_rejected``; NaN/None with fewer than ``MIN_NULL_FIT`` nulls.
+        (scipy ``genextreme`` parameters; shape > 0 is a bounded tail), ``gev_beyond_endpoint``
+        (the event S/N is at or beyond the upper endpoint of a bounded GEV, where its
+        probability is 0; ``fap_upper`` is then the Gumbel value) and ``gumbel_rejected``;
+        NaN/None with fewer than ``MIN_NULL_FIT`` nulls.
     """
     nulls = np.asarray(null_snrs, dtype=float)
     nulls = nulls[np.isfinite(nulls)]
     empty = {'fap': np.nan, 'fap_upper': np.nan, 'fap_gumbel': np.nan, 'gev_shape': np.nan, 'gev_loc': np.nan,
-             'gev_scale': np.nan, 'gumbel_rejected': None}
+             'gev_scale': np.nan, 'gev_beyond_endpoint': None, 'gumbel_rejected': None}
     if len(nulls) < MIN_NULL_FIT or not np.isfinite(event_snr) or np.std(nulls) == 0:
         return empty
     shape, loc, scale = stats.genextreme.fit(nulls)
@@ -355,9 +357,14 @@ def null_false_alarm(event_snr, null_snrs, bootstrap_samples=FAP_BOOTSTRAP_SAMPL
         rejected = bool(test.statistic > test.critical_values[list(test.significance_level).index(5.0)])
     except Exception:
         rejected = None
-    return {'fap': fap, 'fap_upper': float(np.percentile(faps, upper_percentile)) if faps else fap,
-            'fap_gumbel': float(stats.gumbel_r.sf(event_snr, gumbel_loc, gumbel_scale)),
-            'gev_shape': shape, 'gev_loc': loc, 'gev_scale': scale, 'gumbel_rejected': rejected}
+    fap_gumbel = float(stats.gumbel_r.sf(event_snr, gumbel_loc, gumbel_scale))
+    fap_upper = float(np.percentile(faps, upper_percentile)) if faps else fap
+    # a bounded GEV gives probability 0 beyond its endpoint: an extrapolation, not a measurement
+    beyond = bool(shape > 0 and event_snr >= loc + scale / shape)
+    if beyond:
+        fap_upper = fap_gumbel
+    return {'fap': fap, 'fap_upper': fap_upper, 'fap_gumbel': fap_gumbel, 'gev_shape': shape, 'gev_loc': loc,
+            'gev_scale': scale, 'gev_beyond_endpoint': beyond, 'gumbel_rejected': rejected}
 
 
 def false_alarm_statistics(event_snr, null, usable_days, duration_guess, bootstrap_samples=FAP_BOOTSTRAP_SAMPLES,
@@ -381,7 +388,8 @@ def false_alarm_statistics(event_snr, null, usable_days, duration_guess, bootstr
     n_trials = usable_days / duration_guess
     if n == 0:
         return {'p_value': np.nan, 'fap': np.nan, 'fap_upper': np.nan, 'fap_gumbel': np.nan, 'gev_shape': np.nan,
-                'gev_loc': np.nan, 'gev_scale': np.nan, 'gumbel_rejected': None, 'expected_false': np.nan, 'expected_false_empirical': np.nan,
+                'gev_loc': np.nan, 'gev_scale': np.nan, 'gev_beyond_endpoint': None, 'gumbel_rejected': None,
+                'expected_false': np.nan, 'expected_false_empirical': np.nan,
                 'n_trials': n_trials, 'beta': np.nan, 'n_null': 0}
     p_value = (1 + np.sum(snr_max[valid] >= event_snr)) / (1 + n)
     tail = null_false_alarm(event_snr, snr_max[valid], bootstrap_samples=bootstrap_samples, rng=rng)
