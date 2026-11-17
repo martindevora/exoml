@@ -49,10 +49,10 @@ import pandas as pd
 
 from exoml.santo.santo_predict_generator import load_prediction_file
 from exoml.santo.single_transits import CharacterizationOptions, StarParameters, characterize_event, \
-    duplicate_events, event_seed, AUXILIARY_FLAG_NAMES, \
+    duplicate_events, event_seed, AUXILIARY_COLUMNS, AUXILIARY_FLAG_NAMES, auxiliary_from_lc_data, \
     known_transits_from_tois, known_transits_mask, momentum_dump_times, select_event
-from exoml.santo.single_transits.plots import characterization_title, plot_characterization, plot_event, \
-    plot_significance
+from exoml.santo.single_transits.plots import characterization_title, plot_auxiliary, plot_characterization, \
+    plot_event, plot_significance
 from exoml.santo.single_transits.regions import STATS_COLUMNS
 
 
@@ -281,28 +281,10 @@ def characterization_options(args):
                                    auxiliary_false_flag_rate=args.auxiliary_false_flag_rate)
 
 
-AUXILIARY_SERIES = ['centroids_x', 'centroids_y', 'motion_x', 'motion_y', 'background_flux']
-
-
 def auxiliary_series(target_dir):
-    """
-    SPOC centroid, pointing and background series of the target from the ``lc_data.csv``
-    written by the vet stage, ``{name: (time, values)}``; None when it is missing. The
-    background is divided by the median flux (relative units, like the depth).
-    """
+    """Auxiliary series of the target from the ``lc_data.csv`` written by the vet stage; None when missing."""
     lc_data_file = f"{target_dir}/lc_data.csv"
-    if not os.path.exists(lc_data_file):
-        return None
-    lc_data = pd.read_csv(lc_data_file)
-    series = {name: (lc_data['time'].to_numpy(), lc_data[name].to_numpy(dtype=float)) for name in AUXILIARY_SERIES
-              if name in lc_data}
-    median_flux = np.nanmedian(lc_data['flux']) if 'flux' in lc_data else np.nan
-    if 'background_flux' in series:
-        if np.isfinite(median_flux) and median_flux > 0:
-            series['background_flux'] = (series['background_flux'][0], series['background_flux'][1] / median_flux)
-        else:
-            del series['background_flux']
-    return series
+    return auxiliary_from_lc_data(pd.read_csv(lc_data_file)) if os.path.exists(lc_data_file) else None
 
 
 def fit_one_event(args, row, tois_df, other_t0s):
@@ -313,11 +295,12 @@ def fit_one_event(args, row, tois_df, other_t0s):
     tois = tois_df.loc[tois_df['Object Id'] == object_id]
     scores_file = f"{args.scores_dir or args.out_dir + '/scores'}/{row['target_file']}.npy"
     scores = np.load(scores_file) if os.path.exists(scores_file) else None
+    auxiliary = auxiliary_series(f"{args.out_dir}/{object_id}")
     characterized = characterize_event(time, flux, row['t0'], int(row['duration_points']), args.cadence,
                                        scores=scores, star=star_from_tois(tois),
                                        known_transits=known_transits_from_tois(tois), other_event_times=other_t0s,
                                        options=characterization_options(args), seed=event_seed(object_id, row['t0']),
-                                       auxiliary=auxiliary_series(f"{args.out_dir}/{object_id}"))
+                                       auxiliary=auxiliary)
     result = {'target_file': row['target_file'], 'object_id': object_id, 'max_score': row['max_score'],
               **characterized.result}
     if characterized.fit is not None:
@@ -333,6 +316,10 @@ def fit_one_event(args, row, tois_df, other_t0s):
             if not args.significance_only and not args.auxiliary_only:
                 plot_characterization(characterized, characterization_title(object_id, characterized),
                                       f"{prefix}_fit.png")
+            if auxiliary and not args.significance_only:
+                plot_auxiliary(time, flux, auxiliary, result, f"{prefix}_aux.png",
+                               title=f"{object_id} T0={result['t0']:.4f} "
+                                     f"{result.get('flags') or result.get('auxiliary_flags') or ''}")
             if characterized.null is not None:
                 plot_significance(characterized.null['snr_max'], characterized.result, f"{prefix}_fap.png",
                                   expected_false_threshold=args.max_expected_false or 0.01)
@@ -341,9 +328,6 @@ def fit_one_event(args, row, tois_df, other_t0s):
     return result
 
 
-AUXILIARY_COLUMNS = [f"{name}_{suffix}" for name in AUXILIARY_SERIES for suffix in ('shift', 'sigma', 'p')] + \
-    ['background_fraction', 'centroids_x_decorrelated', 'centroids_y_decorrelated', 'depth_without_motion_ppt',
-     'depth_without_motion_p', 'motion_depth_fraction']
 SIGNIFICANCE_COLUMNS = ['snr', 'beta', 'snr_red', 'p_value', 'fap', 'fap_upper', 'fap_gumbel', 'gev_shape',
                         'gev_loc', 'gev_scale', 'gev_beyond_endpoint', 'gumbel_rejected', 'expected_false', 'expected_false_empirical', 'n_trials', 'n_null']
 

@@ -93,7 +93,7 @@ def test_auxiliary_series_flag_a_centroid_shift_during_the_event():
     rng = np.random.default_rng(3)
     centroids_x = 1000 + 0.002 * np.sin(2 * np.pi * time / 3) + rng.normal(0, 0.01, len(time)) + 0.02 * box
     centroids_y = 800 + rng.normal(0, 0.01, len(time))
-    # relative background that rises by the depth: it explains the dip
+    # relative background that rises by the depth during the transit
     background = 0.05 + rng.normal(0, 1e-3, len(time)) + 5e-3 * box
     auxiliary = {'centroids_x': (time, centroids_x), 'centroids_y': (time, centroids_y),
                  'background_flux': (time, background)}
@@ -105,7 +105,8 @@ def test_auxiliary_series_flag_a_centroid_shift_during_the_event():
     assert abs(with_auxiliary['centroids_y_sigma']) < 3 and with_auxiliary['background_flux_sigma'] > 5
     assert abs(with_auxiliary['background_fraction'] - 1) < 0.3
     assert 'centroid_shift' in with_auxiliary['flags'] and 'background_event' in with_auxiliary['flags']
-    assert 'background_explains_dip' in with_auxiliary['flags'] and with_auxiliary['background_flux_p'] < 0.01
+    # the background rises as much as the dip but the flux does not follow it: a real dip
+    assert with_auxiliary['background_flux_p'] < 0.01 and 'background_explains_dip' not in with_auxiliary['flags']
     # a background drop (the target dimming in the background pixels) is not flagged
     falling = {**auxiliary, 'background_flux': (time, 0.05 + rng.normal(0, 1e-3, len(time)) - 5e-3 * box)}
     assert 'background_event' not in characterize_event(*arguments, auxiliary=falling, **options).result['flags']
@@ -162,3 +163,35 @@ def test_a_dip_made_by_the_pointing_is_flagged():
                                 auxiliary={'motion_x': (time, motion_x), 'motion_y': (time, motion_y)}).result
     assert 'motion_event' in result['flags'] and 'motion_explains_dip' in result['flags']
     assert result['motion_depth_fraction'] < 0.5
+
+
+def test_auxiliary_series_from_lc_data_and_figure(tmp_path):
+    import pandas as pd
+    from exoml.santo.single_transits import auxiliary_from_lc_data
+    from exoml.santo.single_transits.plots import plot_auxiliary
+    time = 1500 + np.arange(0, 2, CADENCE)
+    lc_data = pd.DataFrame({'time': time, 'flux': np.full(len(time), 2000.0), 'background_flux': np.full(len(time), 100.0),
+                            'centroids_x': np.full(len(time), 1000.0), 'motion_x': np.zeros(len(time))})
+    auxiliary = auxiliary_from_lc_data(lc_data)
+    assert set(auxiliary) == {'background_flux', 'centroids_x', 'motion_x'}
+    assert np.allclose(auxiliary['background_flux'][1], 0.05)
+    assert 'background_flux' not in auxiliary_from_lc_data(lc_data.drop(columns='flux'))
+    plot_auxiliary(time, np.ones(len(time)), auxiliary, {'t0': 1501.0, 'duration_h': 3.0, 'centroids_x_p': 0.2},
+                   tmp_path / 'aux.png')
+    assert (tmp_path / 'aux.png').exists()
+
+
+def test_a_dip_made_by_subtracting_too_much_background_is_flagged():
+    time, flux = _light_curve()
+    t0, duration = 1510.0, 3 / 24
+    box = box_fractions(time, [t0], [duration], CADENCE)[:, 0]
+    rng = np.random.default_rng(6)
+    # the background estimate rises (e.g. an asteroid in the background pixels) and is subtracted: no transit
+    background = 0.05 + 0.002 * np.sin(2 * np.pi * time / 2.3) + rng.normal(0, 5e-4, len(time)) + 5e-3 * box
+    flux = flux - (background - 0.05)
+    scores = _scores(time, t0, duration)
+    result = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,
+                                star=StarParameters(1.0, 1.0, 0.05, 0.05), options=FAST, seed=1,
+                                auxiliary={'background_flux': (time, background)}).result
+    assert 'background_explains_dip' in result['flags'] and result['background_depth_fraction'] < 0.5
+    assert abs(result['background_fraction'] - 1) < 0.3

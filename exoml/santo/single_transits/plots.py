@@ -130,3 +130,52 @@ def plot_characterization(characterized, title, file):
         axs[1].set_axis_off()
     plt.savefig(file, bbox_inches='tight')
     plt.close(fig)
+
+
+def plot_auxiliary(time, flux, auxiliary, result, file, title=None, window_durations=4.0):
+    """
+    Vetting figure of the auxiliary series around a fitted event (see
+    ``vetting.vet_auxiliary``): the flux with the background inverted on top (they overlap
+    when the background makes the dip), the centroids and the pointing, each relative to its
+    median in the window, with the fitted transit shaded and the p values in the legends.
+
+    ``auxiliary`` is ``{name: (time, values)}`` (``vetting.auxiliary_from_lc_data``) and
+    ``result`` a ``CharacterizedEvent.result`` with ``t0``, ``duration_h``, ``flags`` and the
+    ``<name>_p`` columns.
+    """
+    import matplotlib.pyplot as plt
+    t0, duration = result['t0'], result['duration_h'] / 24
+    half_window = window_durations * duration
+
+    def window(series_time, values):
+        series_time, values = np.asarray(series_time, dtype=float), np.asarray(values, dtype=float)
+        inside = (np.abs(series_time - t0) <= half_window) & np.isfinite(values)
+        return series_time[inside], values[inside] - np.median(values[inside]) if np.any(inside) else values[inside]
+
+    def p_label(name):
+        value = result.get(f"{name}_p", np.nan)
+        return f"{name} (p={value:.2g})" if np.isfinite(value) else name
+    panels = [('Flux', [('flux', (time, flux), '#0072B2', 'flux')]),
+              ('Centroid (px)', [(name, auxiliary.get(name), color, p_label(name))
+                                 for name, color in (('centroids_x', '#009E73'), ('centroids_y', '#CC79A7'))]),
+              ('Pointing (px)', [(name, auxiliary.get(name), color, p_label(name))
+                                 for name, color in (('motion_x', '#E69F00'), ('motion_y', '#56B4E9'))])]
+    if 'background_flux' in auxiliary:
+        background_time, background = auxiliary['background_flux']
+        panels[0][1].append(('background_flux', (background_time, -np.asarray(background, dtype=float)), '#D55E00',
+                             f"- background / median flux ({p_label('background_flux')})"))
+    fig, axs = plt.subplots(len(panels), 1, figsize=(11, 8), sharex=True, constrained_layout=True)
+    for ax, (ylabel, series, ) in zip(axs, panels):
+        for name, data, color, label in series:
+            if data is None:
+                continue
+            series_time, values = window(*data)
+            ax.plot(series_time, values, '.', ms=3, color=color, label=label)
+        ax.axvspan(t0 - duration / 2, t0 + duration / 2, color='0.88', zorder=0)
+        ax.set_ylabel(ylabel)
+        ax.legend(fontsize=8, loc='best')
+    axs[-1].set_xlabel('Time (BTJD)')
+    flags = result.get('flags') if isinstance(result.get('flags'), str) else ''
+    fig.suptitle(title or f"T0={t0:.4f} T14={result['duration_h']:.2f} h  {flags}", fontsize=11)
+    plt.savefig(file, bbox_inches='tight')
+    plt.close(fig)

@@ -17,17 +17,8 @@ from exoml.santo.single_transits.ephemerides import close_to_known_transit, know
     near_secondary_eclipse
 from exoml.santo.single_transits.regions import score_extent
 from exoml.santo.single_transits.selection import default_max_gap_s
+from exoml.santo.single_transits.vetting import vet_auxiliary
 
-AUXILIARY_FLAGS = {'centroids_x': 'centroid_shift', 'centroids_y': 'centroid_shift', 'motion_x': 'motion_event',
-                   'motion_y': 'motion_event', 'background_flux': 'background_event'}
-# series flagged only for changes of one sign: a background rise during the dip is the one that
-# can make it (subtracting too much background); a drop is what the dimming of the target
-# itself leaking into the background pixels produces
-AUXILIARY_SIGNS = {'background_flux': 'greater'}
-AUXILIARY_FLAG_NAMES = sorted(set(AUXILIARY_FLAGS.values()) | {'background_explains_dip', 'motion_explains_dip'})
-# series fitted with others as linear regressors: the centroid follows the pointing, so only
-# the centroid change that the pointing motion does not explain is tested
-AUXILIARY_REGRESSORS = {'centroids_x': ('motion_x', 'motion_y'), 'centroids_y': ('motion_x', 'motion_y')}
 STATUSES = ('candidate', 'known_transit', 'roche', 'excluded_by_data', 'periodic', 'morphology',
             'low_significance', 'fit_failed', 'duplicate')
 
@@ -75,8 +66,8 @@ class CharacterizationOptions:
         Stop after the auxiliary series checks: the result has the fit and auxiliary columns
         only.
     auxiliary_false_flag_rate : float
-        Probability that noise alone gives an event each auxiliary flag (:data:`AUXILIARY_FLAGS`):
-        a series flags the event when its empirical ``p_value`` (:func:`fit.auxiliary_signal`)
+        Probability that noise alone gives an event each auxiliary flag (see
+        :func:`vetting.vet_auxiliary`): a series flags the event when its empirical ``p_value``
         is below this rate divided by the number of series of the flag (two for the
         centroid and the pointing). Flags only: the status is not changed.
     auxiliary_null_positions : int
@@ -107,24 +98,6 @@ class CharacterizedEvent:
     periods: np.ndarray = field(default_factory=lambda: np.array([]))
     allowed_periods: np.ndarray = field(default_factory=lambda: np.array([]))
     null: dict = None
-
-
-def _regressors(auxiliary, names, time):
-    """
-    The ``names`` series of ``auxiliary`` interpolated on ``time``, shape ``(len(time), k)``;
-    None when any of them is missing or has too few valid values.
-    """
-    if not names or not all(name in auxiliary for name in names):
-        return None
-    columns = []
-    for name in names:
-        regressor_time, regressor_values = (np.asarray(values, dtype=float) for values in auxiliary[name])
-        valid = np.isfinite(regressor_time) & np.isfinite(regressor_values)
-        if np.sum(valid) < 10:
-            return None
-        order = np.argsort(regressor_time[valid])
-        columns.append(np.interp(time, regressor_time[valid][order], regressor_values[valid][order]))
-    return np.column_stack(columns)
 
 
 def duplicate_events(t0s, durations, priorities):
@@ -204,18 +177,9 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     seed : int, optional
         Random seed (see :func:`event_seed`).
     auxiliary : dict, optional
-        Auxiliary series of the same data, ``{name: (time, values)}`` (e.g. the SPOC
-        ``centroids_x``, ``centroids_y``, ``motion_x``, ``motion_y`` and ``background_flux``),
-        tested for a change during the event (:func:`fit.auxiliary_signal`). Gives the
-        ``<name>_shift`` and ``<name>_sigma`` columns and the flags of :data:`AUXILIARY_FLAGS`
-        (one-sided for :data:`AUXILIARY_SIGNS`). The centroids are fitted with the pointing
-        motion as regressors (:data:`AUXILIARY_REGRESSORS`, ``<name>_decorrelated``), so
-        ``centroid_shift`` is a centroid change the pointing does not explain, and
-        ``motion_event`` a pointing excursion during the event (a dip from jitter). ``background_flux`` must be the background
-        in the aperture divided by the median flux of the target: its shift is then the
-        depth that the background change would produce, and ``background_fraction`` is that
-        over the event depth (about 1 when the background explains the dip).
-
+        Auxiliary series of the same data, ``{name: (time, values)}`` (see
+        :func:`vetting.auxiliary_from_lc_data`): the centroid, pointing and background checks
+        of :func:`vetting.vet_auxiliary`, with their columns and flags.
     Returns
     -------
     CharacterizedEvent
@@ -228,12 +192,8 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
         ``possible_repeat``, ``no_star``, ``no_null`` (no usable random window, so no
         significance), ``secondary_phase`` (at phase 0.5 of a known
         transit, a possible secondary eclipse; ``secondary_of`` names it) and the auxiliary
-        series flags ``centroid_shift``, ``motion_event`` (with ``motion_explains_dip`` when the
-        dip loses half its depth or its significance with the pointing as flux regressors)
-        and ``background_event`` (with ``background_explains_dip`` when the background rise
-        is 0.5-1.5 times the depth). A
-        centroid shift is expected for a real transit too when other stars contribute flux to
-        the aperture, so it marks events to check, not false positives.
+        series flags (``centroid_shift``, ``motion_event``, ``motion_explains_dip``,
+        ``background_event``, ``background_explains_dip``; see :mod:`vetting`).
     """
     options = options or CharacterizationOptions()
     rng = np.random.default_rng(seed)
@@ -266,52 +226,17 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     if fit is None:
         result['status'] = 'fit_failed'
         return CharacterizedEvent(result)
-    auxiliary_columns, auxiliary_flags = {}, []
     if auxiliary:
         # its own random stream, so adding the auxiliary series does not change the other results
-        auxiliary_rng = np.random.default_rng(None if seed is None else [seed, 1])
-        for name, (series_time, series_values) in auxiliary.items():
-            series_time = np.asarray(series_time, dtype=float)
-            series_values = np.asarray(series_values, dtype=float)
-            series_valid = np.isfinite(series_time) & np.isfinite(series_values)
-            series_keep = series_valid & ~known_transits_mask(series_time, known_transits)
-            regressors = _regressors(auxiliary, AUXILIARY_REGRESSORS.get(name, ()), series_time)
-            if name in AUXILIARY_REGRESSORS:
-                auxiliary_columns[f"{name}_decorrelated"] = regressors is not None
-            signal = stfit.auxiliary_signal(series_time[series_keep], series_values[series_keep], fit, exposure_days,
-                                            cadence_days, max_gap_days, n_positions=options.auxiliary_null_positions,
-                                            excluded_times=other_event_times, rng=auxiliary_rng,
-                                            usable_time=np.sort(series_time[series_valid]),
-                                            regressors=None if regressors is None else regressors[series_keep],
-                                            side=AUXILIARY_SIGNS.get(name, 'both'))
-            auxiliary_columns.update({f"{name}_shift": signal['shift'], f"{name}_sigma": signal['sigma'],
-                                      f"{name}_p": signal['p_value']})
-            flag = AUXILIARY_FLAGS.get(name, f"{name}_event")
-            n_series = sum(AUXILIARY_FLAGS.get(other, f"{other}_event") == flag for other in auxiliary)
-            if signal['p_value'] < options.auxiliary_false_flag_rate / n_series and flag not in auxiliary_flags:
-                auxiliary_flags.append(flag)
-            if name == 'background_flux':
-                fraction = signal['shift'] / fit['depth']
-                auxiliary_columns['background_fraction'] = fraction
-                if 'background_event' in auxiliary_flags and 0.5 <= fraction <= 1.5:
-                    auxiliary_flags.append('background_explains_dip')
-        motion = _regressors(auxiliary, ('motion_x', 'motion_y'), time)
-        if motion is not None:
-            # does the dip survive when the flux is fitted with the pointing as regressors?
-            plain = stfit.fixed_box_amplitude(time, flux, fit['t0'], fit['duration'], fit['half_width'], exposure_days)
-            decorrelated = stfit.auxiliary_signal(time, flux, fit, exposure_days, cadence_days, max_gap_days,
-                                                  n_positions=options.auxiliary_null_positions,
-                                                  excluded_times=other_event_times, rng=auxiliary_rng,
-                                                  usable_time=usable_time, regressors=motion, side='less')
-            fraction = decorrelated['shift'] / plain if plain < 0 else np.nan
-            auxiliary_columns.update({'depth_without_motion_ppt': -decorrelated['shift'] * 1e3,
-                                      'depth_without_motion_p': decorrelated['p_value'],
-                                      'motion_depth_fraction': fraction})
-            if 'motion_event' in auxiliary_flags and (
-                    not fraction >= 0.5 or not decorrelated['p_value'] < options.auxiliary_false_flag_rate):
-                auxiliary_flags.append('motion_explains_dip')
+        auxiliary_columns, auxiliary_flags = vet_auxiliary(
+            time, flux, fit, auxiliary, exposure_days, cadence_days, max_gap_days, known_transits=known_transits,
+            other_event_times=other_event_times, usable_time=usable_time,
+            false_flag_rate=options.auxiliary_false_flag_rate, n_positions=options.auxiliary_null_positions,
+            rng=None if seed is None else [seed, 1])
         result.update(auxiliary_columns)
         result['auxiliary_flags'] = ';'.join(auxiliary_flags)
+    else:
+        auxiliary_flags = []
     if options.auxiliary_only:
         result.update({'t0': fit['t0'], 'duration_h': fit['duration'] * 24, 'depth_ppt': fit['depth'] * 1e3})
         return CharacterizedEvent(result, fit)
