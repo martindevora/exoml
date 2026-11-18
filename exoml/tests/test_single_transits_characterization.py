@@ -106,8 +106,9 @@ def test_auxiliary_series_flag_a_centroid_shift_during_the_event():
     assert abs(with_auxiliary['centroids_y_sigma']) < 3 and with_auxiliary['background_flux_sigma'] > 5
     assert abs(with_auxiliary['background_fraction'] - 1) < 0.3
     assert 'centroid_shift' in with_auxiliary['flags'] and 'background_event' in with_auxiliary['flags']
-    # the background rises as much as the dip but the flux does not follow it: a real dip
-    assert with_auxiliary['background_flux_p'] < 0.01 and 'background_explains_dip' not in with_auxiliary['flags']
+    # a significant background rise as large as the dip explains it, even when the regression cannot
+    # separate the two boxes
+    assert with_auxiliary['background_flux_p'] < 0.01 and 'background_explains_dip' in with_auxiliary['flags']
     # a background drop (the target dimming in the background pixels) is not flagged
     falling = {**auxiliary, 'background_flux': (time, 0.05 + rng.normal(0, 1e-3, len(time)) - 5e-3 * box)}
     assert 'background_event' not in characterize_event(*arguments, auxiliary=falling, **options).result['flags']
