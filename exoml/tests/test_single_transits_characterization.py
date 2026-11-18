@@ -238,3 +238,14 @@ def test_periods_only_reproduces_the_full_characterization():
     for column in ('rp_earth', 'f_roche', 'f_excluded', 'f_single', 'f_grazing', 'period', 'period_p16'):
         assert only[column] == full[column] or (np.isnan(only[column]) and np.isnan(full[column]))
     assert only['period_status'] is None and 'fap' not in only
+
+
+def test_single_transit_candidate_rule():
+    from exoml.santo.single_transits import is_single_transit_candidate
+    good = {'status': 'candidate', 'expected_false': 0.05, 'flags': 'grazing;centroid_shift'}
+    assert is_single_transit_candidate(good)
+    assert not is_single_transit_candidate({**good, 'expected_false': 0.2})
+    assert not is_single_transit_candidate({**good, 'expected_false': np.nan})
+    assert not is_single_transit_candidate({**good, 'flags': 'background_explains_dip'})
+    assert not is_single_transit_candidate({**good, 'status': 'roche'})
+    assert is_single_transit_candidate({**good, 'flags': np.nan})

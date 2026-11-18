@@ -24,7 +24,8 @@ Typical use on one light curve::
                                                auxiliary=auxiliary_from_lc_data(lc_data))
 """
 from exoml.santo.single_transits.characterization import CharacterizationOptions, CharacterizedEvent, \
-    StarParameters, characterize_event, duplicate_events, event_seed, period_constraints
+    StarParameters, MAX_EXPECTED_FALSE, characterize_event, duplicate_events, event_seed, is_single_transit_candidate, \
+    period_constraints
 from exoml.santo.single_transits.vetting import AUXILIARY_COLUMNS, AUXILIARY_FLAG_NAMES, AUXILIARY_FLAGS, \
     AUXILIARY_SERIES, auxiliary_from_lc_data, vet_auxiliary
 from exoml.santo.single_transits.ephemerides import KnownTransit, close_to_known_transit, known_transits_from_tois, \

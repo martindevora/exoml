@@ -111,6 +111,29 @@ class CharacterizedEvent:
     null: dict = None
 
 
+MAX_EXPECTED_FALSE = 0.1
+
+
+def is_single_transit_candidate(result, max_expected_false=MAX_EXPECTED_FALSE):
+    """
+    The single-transit candidate rule: a characterized event (``status = 'candidate'``)
+    whose light curve would produce an equally significant noise event less than
+    ``max_expected_false`` times (``expected_false``), and whose dip is not explained by the
+    pointing or the background (``*_explains_dip`` flags, see :mod:`vetting`). The other flags
+    are warnings for the follow-up, not reasons to reject the event.
+
+    Parameters
+    ----------
+    result : dict or pandas.Series
+        A :class:`CharacterizedEvent` result (or a row of a table of them).
+    """
+    flags = result.get('flags', '')
+    flags = flags if isinstance(flags, str) else ''
+    expected_false = result.get('expected_false', np.nan)
+    return bool(result.get('status') == 'candidate' and np.isfinite(expected_false)
+                and expected_false < max_expected_false and 'explains_dip' not in flags)
+
+
 def period_constraints(time, flux, fit, star, beta, exposure_days, cadence_days, options, rng=None):
     """
     Planet radius and orbital periods of a fitted event (see :func:`fit.sample_periods` and
