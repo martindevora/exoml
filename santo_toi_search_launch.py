@@ -455,6 +455,25 @@ def mark_duplicates(candidates_df):
     return candidates_df
 
 
+_FIT_WORKER = {}
+
+
+def _init_fit_worker(args, tois_df):
+    _FIT_WORKER.update({'args': args, 'tois_df': tois_df})
+
+
+def _fit_task(task):
+    """Fits one event (``(row, other_t0s)``) in a worker; errors become ``status = 'error'`` rows."""
+    row, other_t0s = task
+    logging.info(f"Fitting {row['object_id']} t0={row['t0']}")
+    try:
+        return fit_one_event(_FIT_WORKER['args'], row, _FIT_WORKER['tois_df'], other_t0s)
+    except Exception as e:
+        logging.exception(f"Error fitting {row['object_id']} {row['t0']}")
+        return {'target_file': row['target_file'], 'object_id': row['object_id'], 't0_santo': row['t0'],
+                'status': 'error', 'flags': repr(e)}
+
+
 def fit_stage(args):
     selection_df = pd.read_csv(f"{args.out_dir}/vetting_selection.csv")
     events_df = selection_df.loc[selection_df['reason'] == 'kept']
@@ -479,22 +498,28 @@ def fit_stage(args):
         for _, previous_row in previous.loc[previous['status'] != 'error'].iterrows():
             done[(previous_row['target_file'], round(previous_row['t0_santo'], 6))] = previous_row.to_dict()
         logging.info(f"Resuming: {len(done)} events already fitted, errors are retried")
-    rows = []
+    rows, tasks = [], []
     for _, row in events_df.iterrows():
         key = (row['target_file'], round(row['t0'], 6))
         if key in done:
             rows.append(done[key])
             continue
-        logging.info(f"Fitting {row['object_id']} t0={row['t0']}")
         other_t0s = stats_df.loc[(stats_df['target_file'] == row['target_file']) & (stats_df['type'] == 'fp')
                                  & (np.abs(stats_df['t0'] - row['t0']) > 1e-6), 't0'].to_numpy()
-        try:
-            rows.append(fit_one_event(args, row, tois_df, other_t0s))
-        except Exception as e:
-            logging.exception(f"Error fitting {row['object_id']} {row['t0']}")
-            rows.append({'target_file': row['target_file'], 'object_id': row['object_id'], 't0_santo': row['t0'],
-                         'status': 'error', 'flags': repr(e)})
-        pd.DataFrame(rows).to_csv(candidates_file, index=False)
+        tasks.append((row, other_t0s))
+    logging.info(f"Fitting {len(tasks)} events with {args.workers} workers")
+    if args.workers > 1:
+        import multiprocessing
+        with multiprocessing.get_context('fork').Pool(args.workers, initializer=_init_fit_worker,
+                                                      initargs=(args, tois_df)) as pool:
+            for result in pool.imap(_fit_task, tasks):
+                rows.append(result)
+                pd.DataFrame(rows).to_csv(candidates_file, index=False)
+    else:
+        _init_fit_worker(args, tois_df)
+        for task in tasks:
+            rows.append(_fit_task(task))
+            pd.DataFrame(rows).to_csv(candidates_file, index=False)
     candidates_df = mark_duplicates(pd.DataFrame(rows))
     candidates_df.to_csv(candidates_file, index=False)
     if len(candidates_df) > 0:
@@ -546,6 +571,7 @@ def main():
     parser.add_argument('--max-expected-false', type=float,
                         help="Fit stage: optional cut on the expected false alarms in the light curve.")
     parser.add_argument('--plot', action='store_true', help="Plot light curve, scores and spectrum per target.")
+    parser.add_argument('--workers', type=int, default=1, help="Fit stage: parallel processes for the events.")
     parser.add_argument('--resume', action='store_true',
                         help="Fit stage: keep the events already in candidates.csv and retry the errors.")
     parser.add_argument('--periods-only', action='store_true',

@@ -140,8 +140,9 @@ def test_gev_follows_a_short_tail_that_the_gumbel_overestimates():
     for seed in range(3):
         nulls = stats.genextreme.rvs(shape, loc=3.0, scale=0.4, size=300, random_state=seed)
         far = null_false_alarm(snr, nulls, bootstrap_samples=200)
-        # the point GEV value is unstable past the largest null; the bootstrap upper value is not
-        assert 0.3 < far['fap_upper'] / 1e-3 < 5 and far['fap_gumbel'] > 3 * far['fap_upper']
+        # the upper value lies between the true probability and the Gumbel one: the resamples whose
+        # bounded GEV ends below the event use their Gumbel value
+        assert far['fap_upper'] > 0.3e-3 and far['fap_upper'] < 3 * far['fap_gumbel'] and far['fap_gumbel'] > 3e-3
         assert not far['gev_beyond_endpoint']
 
 
@@ -153,7 +154,7 @@ def test_events_beyond_a_bounded_gev_get_the_gumbel_value():
     assert shape > 0
     far = null_false_alarm(loc + 1.5 * scale / shape, nulls, bootstrap_samples=100)
     assert far['gev_beyond_endpoint'] and far['fap'] == 0
-    assert far['fap_upper'] == far['fap_gumbel'] > 0
+    assert 0.5 * far['fap_gumbel'] < far['fap_upper'] < 2 * far['fap_gumbel']
 
 
 def test_false_alarm_statistics_ignore_failed_null_searches():
@@ -202,3 +203,31 @@ def test_a_depth_beyond_the_companion_limit_keeps_its_central_geometries():
     # 29 ppt on a 1.4 solar-radius star needs k = 0.17 > 0.2 / 1.4: the limit is raised to sqrt(depth)
     periods = sample_periods(7.2 / 24, 0.27 / 24, 0.0289, 1.405, 0, 1.11, 0, n_samples=2000, rng=0)
     assert len(periods) > 1000 and np.median(periods) > 1
+
+
+def test_a_dip_next_to_a_rise_of_its_size_is_a_level_change():
+    from exoml.santo.single_transits.fit import adjacent_level_change
+    duration = 2 / 24
+    time, flux = _light_curve(4e-3, [10.0], duration, sigma=1e-3, seed=12)
+    fit = fit_event(time, flux, 10.0, duration, CADENCE, CADENCE)
+    clean = alternative_models(time, flux, fit, CADENCE, CADENCE)
+    assert clean['level_change_ratio'] < 0.5 and 'level_change' not in morphology_flags(clean)
+    # a brightening of the same size and about one duration wide right before the dip
+    ramp = flux + 5e-3 * np.exp(-0.5 * ((time - (10.0 - 1.2 * duration)) / duration) ** 2)
+    ramp_fit = fit_event(time, ramp, 10.0, duration, CADENCE, CADENCE)
+    alternatives = alternative_models(time, ramp, ramp_fit, CADENCE, CADENCE)
+    assert alternatives['level_change_kind'] == 'before' and 'level_change' in morphology_flags(alternatives)
+
+
+def test_transits_need_a_duration_of_margin_to_the_segment_edges():
+    from exoml.santo.single_transits.fit import transit_is_complete
+    time = np.arange(0, 3, CADENCE)
+    duration, max_gap = 0.1, 1200 / 86400
+    # 0.75 durations of data before the ingress: enough baseline for the fit, too close to the edge
+    assert not transit_is_complete(time, 0.125, duration, max_gap)
+    assert transit_is_complete(time, 0.125, duration, max_gap, edge_margin=0.5)
+    assert transit_is_complete(time, 0.2, duration, max_gap)
+    # a downlink gap is a segment edge, a short gap is not
+    segmented = time[(time < 1.0) | (time > 1.5)]
+    assert not transit_is_complete(segmented, 1.62, duration, max_gap)
+    assert transit_is_complete(segmented, 1.7, duration, max_gap)

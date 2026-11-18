@@ -27,6 +27,8 @@ class KnownTransit:
     epoch_err, period_err : float
         1-sigma ephemeris uncertainties in days (0 when unknown). Catalog ephemerides
         propagated over many cycles can drift by more than a transit duration.
+    depth : float, optional
+        Relative transit depth (NaN when unknown), to compare events at phase 0.5 with it.
     tolerance_days : float, optional
         Minimum tolerance of :func:`close_to_known_transit` for this signal, overriding the
         global one: 0 for published planets with reliable ephemerides, so an event is the
@@ -40,6 +42,7 @@ class KnownTransit:
     epoch_err: float = 0.0
     period_err: float = 0.0
     tolerance_days: float = None
+    depth: float = np.nan
 
     def time_uncertainty(self, ts):
         """1-sigma uncertainty of the predicted mid-transit closest to ``ts``."""
@@ -129,14 +132,16 @@ def known_transits_from_tois(tois, epoch_offset=2457000):
     return [KnownTransit(epoch=toi['Epoch (BJD)'] - epoch_offset, period=toi['Period (days)'],
                          duration=toi['Duration (hours)'] / 24, name=str(toi.get('OI', '')),
                          epoch_err=float(np.nan_to_num(toi.get('Epoch (BJD) err', 0.0))),
-                         period_err=float(np.nan_to_num(toi.get('Period (days) err', 0.0))))
+                         period_err=float(np.nan_to_num(toi.get('Period (days) err', 0.0))),
+                         depth=float(toi.get('Depth (ppm)', np.nan)) / 1e6)
             for _, toi in tois.iterrows()]
 
 
 def known_transits_from_archive(planets, epoch_offset=2457000):
     """
     Converts rows of the NASA Exoplanet Archive planetary systems tables (``pl_name``,
-    ``pl_tranmid``, ``pl_orbper``, ``pl_trandur`` in hours, and the optional ``pl_tranmiderr1``,
+    ``pl_tranmid``, ``pl_orbper``, ``pl_trandur`` in hours, and the optional ``pl_trandep`` in per
+    cent, ``pl_tranmiderr1``,
     ``pl_tranmiderr2``, ``pl_orbpererr1`` and ``pl_orbpererr2``) to :class:`KnownTransit` with
     ``tolerance_days = 0``. Planets without a transit midtime or duration (e.g. planets found
     by radial velocities that do not transit) are skipped.
@@ -152,5 +157,6 @@ def known_transits_from_archive(planets, epoch_offset=2457000):
         transits.append(KnownTransit(epoch=planet['pl_tranmid'] - epoch_offset, period=planet['pl_orbper'],
                                      duration=planet['pl_trandur'] / 24, name=str(planet.get('pl_name', '')),
                                      epoch_err=error(planet, 'pl_tranmiderr1', 'pl_tranmiderr2'),
-                                     period_err=error(planet, 'pl_orbpererr1', 'pl_orbpererr2'), tolerance_days=0.0))
+                                     period_err=error(planet, 'pl_orbpererr1', 'pl_orbpererr2'), tolerance_days=0.0,
+                                     depth=float(planet.get('pl_trandep', np.nan)) / 100))
     return transits

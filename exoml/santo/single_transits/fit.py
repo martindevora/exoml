@@ -189,21 +189,31 @@ def _fit_event_grid(time, flux, t0_guess, t0_span, cadence_days, min_duration, m
             't0_offsets': t0_offsets, 'durations': durations, 'half_width': half_width, 'search': search}
 
 
-def transit_is_complete(time, t0, duration, max_gap_days, margin=0.5):
+def transit_is_complete(time, t0, duration, max_gap_days, margin=0.5, edge_margin=1.0, segment_gap_days=0.25):
     """
     Whether the fitted transit is fully observed: data cover ``[t0 - (1/2 + margin) T,
     t0 + (1/2 + margin) T]`` (the transit and ``margin`` durations of baseline before the
-    ingress and after the egress) without any gap longer than ``max_gap_days``. A box fitted
-    against the edge of a gap or of the light curve is a step, not a transit.
+    ingress and after the egress) without any gap longer than ``max_gap_days``, and the
+    transit is at least ``edge_margin`` durations away from the edges of its data segment
+    (the light curve ends and the gaps longer than ``segment_gap_days``, such as the data
+    downlinks), where ramps and scattered light are common. A box fitted against the edge of
+    a gap or of the light curve is a step, not a transit.
     """
+    time = np.sort(np.asarray(time, dtype=float))
+
     half = (0.5 + margin) * duration
     start, end = t0 - half, t0 + half
-    inside = np.sort(np.asarray(time, dtype=float))
-    inside = inside[(inside >= start) & (inside <= end)]
-    if len(inside) < 2:
+    inside = time[(time >= start) & (time <= end)]
+    if len(inside) < 2 or np.max(np.diff(np.concatenate([[start], inside, [end]]))) > max_gap_days:
         return False
-    steps = np.diff(np.concatenate([[start], inside, [end]]))
-    return bool(np.max(steps) <= max_gap_days)
+    # the data segment of the event: bounded by the light curve ends and the gaps longer than
+    # segment_gap_days (shorter holes, e.g. masked known transits, do not end a segment)
+    breaks = np.where(np.diff(time) > max(segment_gap_days, max_gap_days))[0]
+    starts, ends = np.r_[time[0], time[breaks + 1]], np.r_[time[breaks], time[-1]]
+    segment = np.searchsorted(starts, t0, side='right') - 1
+    edge_half = (0.5 + edge_margin) * duration
+    return bool(segment >= 0 and starts[segment] <= t0 - edge_half + max_gap_days
+                and ends[segment] >= t0 + edge_half - max_gap_days)
 
 
 def window_is_usable(time, center, half_width, cadence_days, max_gap_days, min_coverage=0.8):
@@ -249,31 +259,59 @@ def _grid(fit):
     return grid_t0.ravel(), grid_duration.ravel()
 
 
-def null_distribution(time, flux, fit, exposure_days, cadence_days, max_gap_days, n_positions=300, degree=2,
-                      excluded_times=(), rng=None, usable_time=None):
+def scan_positions(time, half_width, step, cadence_days, max_gap_days, excluded_times=(), usable_time=None):
     """
-    Searches at random positions of the light curve with the same grid as the event.
+    Window centers on a regular grid of ``step`` days covering the whole light curve, with
+    usable data (see :func:`window_is_usable`, judged on ``usable_time``) and ``2 * half_width``
+    away from every time in ``excluded_times``. Deterministic: unlike
+    :func:`random_positions`, the null search does not depend on a random draw.
+    """
+    time = np.asarray(time, dtype=float)
+    usable_time = time if usable_time is None else np.asarray(usable_time, dtype=float)
+    start, end = time.min() + half_width, time.max() - half_width
+    if not end > start:
+        return np.array([])
+    centers = np.arange(start, end, step)
+    forbidden = np.asarray(excluded_times, dtype=float)
+    if len(forbidden) > 0:
+        centers = centers[np.all(np.abs(centers[:, None] - forbidden[None, :]) > 2 * half_width, axis=1)]
+    return np.array([center for center in centers
+                     if window_is_usable(usable_time, center, half_width, cadence_days, max_gap_days)])
+
+
+def null_distribution(time, flux, fit, exposure_days, cadence_days, max_gap_days, n_positions=300, degree=2,
+                      excluded_times=(), rng=None, usable_time=None, scan_step=None):
+    """
+    Searches at positions of the light curve away from the event with the same grid as the
+    event: every ``scan_step`` days when given (:func:`scan_positions`), or ``n_positions``
+    random positions otherwise (:func:`random_positions`).
 
     Returns
     -------
     dict
         ``snr_max`` (best S/N of each local search, comparable with the event S/N),
         ``snr_fixed`` (S/N of the event duration at the window center, whose robust
-        scatter is the red-noise factor ``beta``), and ``n_positions``.
+        scatter is the red-noise factor ``beta``), ``positions`` (sorted when scanned) and
+        ``n_positions``.
     """
     offsets, durations = _grid(fit)
     central_index = int(np.argmin(np.abs(fit['t0_offsets']))) * len(fit['durations']) + \
         int(np.argmin(np.abs(fit['durations'] - fit['duration'])))
-    positions = random_positions(time, fit['half_width'], cadence_days, max_gap_days, n_positions,
-                                 np.concatenate([[fit['t0']], np.asarray(excluded_times, dtype=float)]), rng,
-                                 usable_time)
+    excluded = np.concatenate([[fit['t0']], np.asarray(excluded_times, dtype=float)])
+    if scan_step is not None:
+        positions = scan_positions(time, fit['half_width'], scan_step, cadence_days, max_gap_days, excluded,
+                                   usable_time)
+    else:
+        positions = random_positions(time, fit['half_width'], cadence_days, max_gap_days, n_positions, excluded, rng,
+                                     usable_time)
     snr_max, snr_fixed = [], []
     for center in positions:
         search = search_boxes(time, flux, center, fit['half_width'], center + offsets, durations, exposure_days,
                               degree)
         snr_max.append(search['snr'][search['best']] if search is not None else 0.0)
         snr_fixed.append(search['snr'][central_index] if search is not None else 0.0)
-    return {'snr_max': np.array(snr_max), 'snr_fixed': np.array(snr_fixed), 'n_positions': len(positions)}
+    return {'snr_max': np.array(snr_max), 'snr_fixed': np.array(snr_fixed), 'positions': np.asarray(positions),
+            'n_positions': len(positions)}
 
 
 def injection_recovery(time, flux, fit, exposure_days, cadence_days, max_gap_days, n_injections=100, degree=2,
@@ -330,7 +368,7 @@ FAP_UPPER_PERCENTILE = 95
 
 
 def null_false_alarm(event_snr, null_snrs, bootstrap_samples=FAP_BOOTSTRAP_SAMPLES,
-                     upper_percentile=FAP_UPPER_PERCENTILE, rng=0):
+                     upper_percentile=FAP_UPPER_PERCENTILE, rng=0, block_size=1):
     """
     False-alarm probability of ``event_snr`` against the null S/N maxima.
 
@@ -338,21 +376,24 @@ def null_false_alarm(event_snr, null_snrs, bootstrap_samples=FAP_BOOTSTRAP_SAMPL
     the empirical probability cannot go below ``1 / (n + 1)``, so a fitted distribution
     extrapolates the tail. ``fap`` uses a generalized extreme-value (GEV) distribution with
     free shape and ``fap_upper`` is its ``upper_percentile`` percentile over bootstrap
-    resamples of the nulls (how much the extrapolation depends on which nulls were drawn).
+    resamples of the nulls (how much the extrapolation depends on the noise realization).
     ``fap_gumbel`` (GEV shape 0, the EMLS choice) is a conservative value: the TESS nulls have
-    shorter tails than a Gumbel. Validated on 12 events of the 120 s TOI search, fitting 300
-    nulls and comparing with 3000: at the 99th and 99.9th null percentiles the GEV gives
-    0.99 and 2.6 times the true probability (median), the Gumbel 3.5 and 22 times, and an
-    Anderson-Darling test rejects the Gumbel in all of them (``gumbel_rejected``).
+    mostly shorter tails than a Gumbel.
+
+    The nulls of a scan come from overlapping windows: ``block_size`` consecutive nulls
+    (one window length) are resampled together (moving-block bootstrap), so the bootstrap
+    reflects the number of independent windows instead of the number of positions. A bounded
+    GEV gives probability 0 beyond its upper endpoint, which is an extrapolation artefact:
+    the resamples whose GEV ends below the event use their Gumbel probability instead, so
+    ``fap_upper`` changes continuously when the event approaches the endpoint.
 
     Returns
     -------
     dict
         ``fap``, ``fap_upper``, ``fap_gumbel``, ``gev_shape``, ``gev_loc``, ``gev_scale``
         (scipy ``genextreme`` parameters; shape > 0 is a bounded tail), ``gev_beyond_endpoint``
-        (the event S/N is at or beyond the upper endpoint of a bounded GEV, where its
-        probability is 0; ``fap_upper`` is then the Gumbel value) and ``gumbel_rejected``;
-        NaN/None with fewer than ``MIN_NULL_FIT`` nulls.
+        (the event S/N is at or beyond the upper endpoint of the GEV fitted to all the nulls)
+        and ``gumbel_rejected``; NaN/None with fewer than ``MIN_NULL_FIT`` nulls.
     """
     nulls = np.asarray(null_snrs, dtype=float)
     nulls = nulls[np.isfinite(nulls)]
@@ -363,15 +404,23 @@ def null_false_alarm(event_snr, null_snrs, bootstrap_samples=FAP_BOOTSTRAP_SAMPL
     shape, loc, scale = stats.genextreme.fit(nulls)
     gumbel_loc, gumbel_scale = stats.gumbel_r.fit(nulls)
     rng = np.random.default_rng(rng)
+    n = len(nulls)
+    block_size = int(min(max(1, block_size), n))
+    n_blocks = int(np.ceil(n / block_size))
     faps = []
     for _ in range(bootstrap_samples):
-        sample = rng.choice(nulls, len(nulls))
+        starts = rng.integers(0, n - block_size + 1, n_blocks)
+        sample = np.concatenate([nulls[start:start + block_size] for start in starts])[:n]
         if np.std(sample) == 0:
             continue
         # starting from the full-sample fit keeps the bootstrap fast and on the same solution branch
-        sample_fit = stats.genextreme.fit(sample, shape, loc=loc, scale=scale)
-        if sample_fit[2] > 0:
-            faps.append(stats.genextreme.sf(event_snr, *sample_fit))
+        sample_shape, sample_loc, sample_scale = stats.genextreme.fit(sample, shape, loc=loc, scale=scale)
+        if not sample_scale > 0:
+            continue
+        if sample_shape > 0 and event_snr >= sample_loc + sample_scale / sample_shape:
+            faps.append(stats.gumbel_r.sf(event_snr, *stats.gumbel_r.fit(sample)))
+        else:
+            faps.append(stats.genextreme.sf(event_snr, sample_shape, sample_loc, sample_scale))
     fap = float(stats.genextreme.sf(event_snr, shape, loc, scale))
     try:
         test = stats.anderson(nulls, dist='gumbel_r')
@@ -379,17 +428,14 @@ def null_false_alarm(event_snr, null_snrs, bootstrap_samples=FAP_BOOTSTRAP_SAMPL
     except Exception:
         rejected = None
     fap_gumbel = float(stats.gumbel_r.sf(event_snr, gumbel_loc, gumbel_scale))
-    fap_upper = float(np.percentile(faps, upper_percentile)) if faps else fap
-    # a bounded GEV gives probability 0 beyond its endpoint: an extrapolation, not a measurement
     beyond = bool(shape > 0 and event_snr >= loc + scale / shape)
-    if beyond:
-        fap_upper = fap_gumbel
+    fap_upper = float(np.percentile(faps, upper_percentile)) if faps else (fap_gumbel if beyond else fap)
     return {'fap': fap, 'fap_upper': fap_upper, 'fap_gumbel': fap_gumbel, 'gev_shape': shape, 'gev_loc': loc,
             'gev_scale': scale, 'gev_beyond_endpoint': beyond, 'gumbel_rejected': rejected}
 
 
 def false_alarm_statistics(event_snr, null, usable_days, duration_guess, bootstrap_samples=FAP_BOOTSTRAP_SAMPLES,
-                           rng=0):
+                           rng=0, block_size=1):
     """
     Significance of the event from its null distribution.
 
@@ -400,7 +446,10 @@ def false_alarm_statistics(event_snr, null, usable_days, duration_guess, bootstr
     of independent local searches in the usable data, ``expected_false = fap_upper *
     n_trials`` the expected number of false alarms as strong as the event in the light curve
     (``p_value * n_trials`` without a Gumbel fit) and ``expected_false_empirical =
-    p_value * n_trials``. Null positions where the search failed (S/N 0) are not trials.
+    p_value * n_trials``. Null positions where the search failed (S/N 0) are not trials. With
+    scanned nulls, ``block_size`` consecutive positions are correlated: the empirical
+    probability counts ``n / block_size`` independent windows, and the GEV bootstrap resamples
+    blocks (:func:`null_false_alarm`).
     ``beta`` is the robust scatter of ``snr_fixed``, floored at 1.
     """
     snr_max = np.asarray(null['snr_max'], dtype=float)
@@ -412,8 +461,12 @@ def false_alarm_statistics(event_snr, null, usable_days, duration_guess, bootstr
                 'gev_loc': np.nan, 'gev_scale': np.nan, 'gev_beyond_endpoint': None, 'gumbel_rejected': None,
                 'expected_false': np.nan, 'expected_false_empirical': np.nan,
                 'n_trials': n_trials, 'beta': np.nan, 'n_null': 0}
-    p_value = (1 + np.sum(snr_max[valid] >= event_snr)) / (1 + n)
-    tail = null_false_alarm(event_snr, snr_max[valid], bootstrap_samples=bootstrap_samples, rng=rng)
+    # scanned nulls overlap: an exceedance spans about block_size positions, and n / block_size
+    # windows are independent
+    block_size = max(1, int(block_size))
+    p_value = (1 + np.sum(snr_max[valid] >= event_snr) / block_size) / (1 + n / block_size)
+    tail = null_false_alarm(event_snr, snr_max[valid], bootstrap_samples=bootstrap_samples, rng=rng,
+                            block_size=block_size)
     probability = tail['fap_upper'] if np.isfinite(tail['fap_upper']) else p_value
     beta = max(1.0, _robust_std(np.asarray(null['snr_fixed'], dtype=float)[valid]))
     return {'p_value': p_value, **tail, 'expected_false': probability * n_trials,
@@ -762,13 +815,51 @@ def alternative_models(time, flux, fit, exposure_days, cadence_days, degree=2, b
                                    'bump_ratio': float(bump_amplitude / depth) if depth > 0 else np.nan,
                                    'bump_side': side,
                                    'depth_ratio_with_bump': float(-coefficients[0] / depth) if depth > 0 else np.nan})
+    result.update(adjacent_level_change(tw, fw, t0, duration, depth, sigma))
     return result
 
 
-def morphology_flags(alternatives, bump_snr_threshold=5.0):
+def adjacent_level_change(time, flux, t0, duration, depth, sigma):
+    """
+    The largest change of the flux level right next to the event: the median flux within one
+    duration before the ingress and after the egress against the far baseline (between 2 and 6
+    durations from the event), and the jump between the two sides. A dip that follows or
+    precedes a rise, or sits on a step, of a size similar to its depth is not a transit; the
+    polynomial baseline of the fit absorbs part of such changes, so the levels are measured
+    on the normalized flux directly.
+
+    Returns
+    -------
+    dict
+        ``level_change_ratio`` (largest change over the depth), ``level_change_snr`` (its
+        significance with the white-noise ``sigma`` of a point, already inflated by beta) and
+        ``level_change_kind`` (``'before'``, ``'after'`` or ``'step'``).
+    """
+    empty = {'level_change_ratio': np.nan, 'level_change_snr': np.nan, 'level_change_kind': ''}
+    pre = flux[(time >= t0 - 1.5 * duration) & (time < t0 - 0.5 * duration)]
+    post = flux[(time > t0 + 0.5 * duration) & (time <= t0 + 1.5 * duration)]
+    far = flux[(np.abs(time - t0) > 2 * duration) & (np.abs(time - t0) < 6 * duration)]
+    if min(len(pre), len(post), len(far)) < 5 or not depth > 0 or not sigma > 0:
+        return empty
+    changes = {'before': (np.median(pre) - np.median(far), np.sqrt(1 / len(pre) + 1 / len(far))),
+               'after': (np.median(post) - np.median(far), np.sqrt(1 / len(post) + 1 / len(far))),
+               'step': (np.median(post) - np.median(pre), np.sqrt(1 / len(post) + 1 / len(pre)))}
+    kind, (change, scale) = max(changes.items(), key=lambda item: abs(item[1][0]))
+    # medians are 1.25 times noisier than means for Gaussian noise
+    return {'level_change_ratio': float(abs(change) / depth), 'level_change_snr': float(abs(change) / (1.25 * sigma * scale)),
+            'level_change_kind': kind}
+
+
+def morphology_flags(alternatives, bump_snr_threshold=5.0, level_change_ratio=1.0, level_change_snr=3.0):
     """
     ``bump_adjacent`` when the brightening next to the event found by
-    :func:`alternative_models` is more significant than ``bump_snr_threshold``.
+    :func:`alternative_models` is more significant than ``bump_snr_threshold``, or at least as
+    large as the dip (``level_change_ratio``) with a significance above ``level_change_snr``, and
+    ``level_change`` when the flux level right next to the event changes by at least
+    ``level_change_ratio`` times the depth with a significance above ``level_change_snr``
+    (:func:`adjacent_level_change`): a dip next to a rise, a fall or on a step of its own size.
+    On the 39 events of the published search accepted visually and fitted here, the
+    level-change rule flags only one, already flagged as ``bump_adjacent``.
 
     Validated against the visual decisions of the published search (51 accepted and 747
     rejected events with vetting sheets): ``bump_snr > 5`` flags 1 of 47 fitted accepted
@@ -776,4 +867,12 @@ def morphology_flags(alternatives, bump_snr_threshold=5.0):
     and depth ratios did not separate the two groups (``step_ssr_ratio <= 1`` flagged 15%
     and 17%), so they are only reported.
     """
-    return ['bump_adjacent'] if alternatives['bump_snr'] > bump_snr_threshold else []
+    # a narrow brightening: very significant, or at least as large as the dip (same size rule as
+    # the level changes)
+    bump = alternatives['bump_snr'] > bump_snr_threshold or (
+        alternatives.get('bump_ratio', np.nan) >= level_change_ratio and alternatives['bump_snr'] > level_change_snr)
+    flags = ['bump_adjacent'] if bump else []
+    if alternatives.get('level_change_ratio', np.nan) >= level_change_ratio and \
+            alternatives.get('level_change_snr', np.nan) > level_change_snr:
+        flags.append('level_change')
+    return flags

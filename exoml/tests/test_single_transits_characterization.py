@@ -249,3 +249,18 @@ def test_single_transit_candidate_rule():
     assert not is_single_transit_candidate({**good, 'flags': 'background_explains_dip'})
     assert not is_single_transit_candidate({**good, 'status': 'roche'})
     assert is_single_transit_candidate({**good, 'flags': np.nan})
+
+
+def test_an_event_at_phase_half_deeper_than_the_known_transit_is_not_its_secondary():
+    time, flux = _light_curve()
+    t0, duration = 1510.0, 3 / 24
+    flux -= 5e-3 * box_fractions(time, [t0], [duration], CADENCE)[:, 0]
+    scores = _scores(time, t0, duration)
+    # a 1 ppt known planet with P = 16 d whose phase 0.5 falls on the event
+    known = [KnownTransit(epoch=t0 - 8.0, period=16.0, duration=2 / 24, name='TOI 1.01', depth=1e-3)]
+    result = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,
+                                star=StarParameters(1.0, 1.0, 0.05, 0.05), known_transits=known, options=FAST,
+                                seed=1).result
+    assert 'secondary_phase' in result['flags'] and 'deeper_than_primary' in result['flags']
+    # tolerance max(0.1 d, known transit duration) at each side of phase 0.5
+    assert 4 < result['secondary_depth_ratio'] < 6 and abs(result['secondary_chance'] - 2 * 0.1 / 16) < 1e-6

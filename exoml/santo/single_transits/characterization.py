@@ -50,7 +50,13 @@ class CharacterizationOptions:
         Events closer than ``max(tolerance, duration)`` to a known transit get
         ``status = 'known_transit'``.
     null_positions, injections, period_samples : int
-        Sizes of the null search, the injection-recovery test and the period sampling.
+        Sizes of the random null search (when ``null_scan`` is off), the injection-recovery test
+        and the period sampling.
+    null_scan : bool
+        Null search on a regular grid covering the whole light curve instead of random
+        positions: deterministic, so the significance does not depend on a random draw.
+    null_scan_step : float
+        Step of the null scan in fitted durations (at least one cadence).
     b_max : float or None
         Maximum impact parameter of the period sampling; every transiting geometry,
         grazing included, when ``None`` (see :func:`fit.sample_periods`).
@@ -79,6 +85,9 @@ class CharacterizationOptions:
     transit_margin : float
         Durations of baseline required before the ingress and after the egress of the fitted
         transit, with the transit itself, without gaps (``status = 'incomplete_transit'``).
+    transit_edge_margin : float
+        Durations between the transit and the edges of its data segment (light curve ends and
+        gaps longer than 0.25 d), also ``incomplete_transit`` when shorter.
     auxiliary_null_positions : int
         Null positions of the auxiliary series (fast fits; enough for p values of 1e-3).
     """
@@ -86,6 +95,8 @@ class CharacterizationOptions:
     min_max_duration_days: float = 0.0
     known_transit_tolerance_days: float = 0.1
     null_positions: int = 300
+    null_scan: bool = True
+    null_scan_step: float = 0.5
     injections: int = 100
     period_samples: int = 20000
     b_max: float = None
@@ -97,6 +108,7 @@ class CharacterizationOptions:
     auxiliary_only: bool = False
     periods_only: bool = False
     transit_margin: float = 0.5
+    transit_edge_margin: float = 1.0
     auxiliary_false_flag_rate: float = 0.01
     auxiliary_null_positions: int = 1000
 
@@ -290,7 +302,10 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
         (most allowed periods are grazing transits, so the radius is a lower limit),
         ``possible_repeat``, ``no_star``, ``no_null`` (no usable random window, so no
         significance), ``secondary_phase`` (at phase 0.5 of a known
-        transit, a possible secondary eclipse; ``secondary_of`` names it), ``near_known_transit``
+        transit, a possible secondary eclipse; ``secondary_of`` names it, ``secondary_depth_ratio``
+        compares the depths and ``secondary_chance`` is the probability of falling at phase 0.5
+        by chance), ``deeper_than_primary`` (at phase 0.5 but deeper than the known transit, so
+        not its secondary eclipse), ``level_change`` (see :func:`fit.morphology_flags`), ``near_known_transit``
         (within the global tolerance of a known transit with its own smaller tolerance, i.e. a
         published planet whose transit does not overlap the event; ``near_known_of``) and the auxiliary
         series flags (``centroid_shift``, ``motion_event``, ``motion_explains_dip``,
@@ -330,7 +345,7 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
         return CharacterizedEvent(result)
     # judged on the data used by the fit: the holes of masked known transits leave no baseline either
     if not stfit.transit_is_complete(time, fit['t0'], fit['duration'], max_gap_days,
-                                     margin=options.transit_margin):
+                                     margin=options.transit_margin, edge_margin=options.transit_edge_margin):
         result.update({'status': 'incomplete_transit', 't0': fit['t0'], 'duration_h': fit['duration'] * 24,
                        'depth_ppt': fit['depth'] * 1e3})
         return CharacterizedEvent(result, fit)
@@ -356,11 +371,16 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     if options.auxiliary_only:
         result.update({'t0': fit['t0'], 'duration_h': fit['duration'] * 24, 'depth_ppt': fit['depth'] * 1e3})
         return CharacterizedEvent(result, fit)
+    scan_step = max(options.null_scan_step * fit['duration'], cadence_days) if options.null_scan else None
     null = stfit.null_distribution(time, flux, fit, exposure_days, cadence_days, max_gap_days,
                                    n_positions=options.null_positions, excluded_times=other_event_times, rng=rng,
-                                   usable_time=usable_time)
+                                   usable_time=usable_time, scan_step=scan_step)
+    # the searches of two scanned windows are correlated while their boxes overlap: over the span
+    # of their mid-times plus the longest box of the grid
+    correlation_days = (fit['t0_offsets'][-1] - fit['t0_offsets'][0]) + fit['durations'][-1]
+    block_size = int(np.ceil(correlation_days / scan_step)) if options.null_scan else 1
     significance = stfit.false_alarm_statistics(fit['snr'], null, len(time) * cadence_days, duration_guess,
-                                                rng=seed)
+                                                rng=seed, block_size=block_size)
     beta = significance['beta'] if np.isfinite(significance['beta']) else 1.0
     significance_columns = {'snr': fit['snr'], 'beta': beta, 'snr_red': fit['snr'] / beta,
                             **{key: value for key, value in significance.items() if key != 'beta'}}
@@ -390,6 +410,14 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     if secondary is not None:
         flags.append('secondary_phase')
         result['secondary_of'] = secondary.name
+        # a planet's secondary eclipse is far shallower than its transit: an event deeper than the
+        # known transit is not its secondary, and coincidences are likely for short periods
+        result['secondary_depth_ratio'] = fit['depth'] / secondary.depth if secondary.depth > 0 else np.nan
+        tolerance = max(options.known_transit_tolerance_days if secondary.tolerance_days is None else secondary.tolerance_days,
+                        secondary.duration)
+        result['secondary_chance'] = min(1.0, 2 * tolerance / secondary.period)
+        if result['secondary_depth_ratio'] > 1:
+            flags.append('deeper_than_primary')
     if near_known is not None:
         flags.append('near_known_transit')
         result['near_known_of'] = near_known.name
