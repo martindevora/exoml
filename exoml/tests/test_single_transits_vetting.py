@@ -5,7 +5,7 @@ from exoml.santo.single_transits.ephemerides import KnownTransit, close_to_known
     known_transits_mask, near_secondary_eclipse
 from exoml.santo.single_transits.regions import boolean_regions, classify_regions, detect_events, \
     local_transit_statistics, score_extent
-from exoml.santo.single_transits.vetting import high_pass, vet_auxiliary
+from exoml.santo.single_transits.vetting import vet_auxiliary
 from exoml.santo.single_transits.selection import event_window, has_gaps, has_momentum_dump, momentum_dump_times, \
     select_event
 
@@ -210,15 +210,6 @@ def _background_case(slow_trend, seed=5):
     flux = 1 - bump + rng.normal(0, 3e-4, len(time))
     fit = {'t0': t0, 'duration': duration, 'depth': depth, 'half_width': 3 * duration}
     return time, flux, fit, {'background_flux': (time, background)}, cadence
-
-
-def test_high_pass_removes_the_slow_trend_and_keeps_the_transit_scale_bump():
-    time, _, fit, auxiliary, cadence = _background_case(slow_trend=1e-3)
-    filtered = high_pass(time, auxiliary['background_flux'][1], 4 * fit['duration'])
-    inside = np.abs(time - fit['t0']) < fit['duration'] / 2
-    assert abs(np.mean(filtered[inside]) - fit['depth']) < 3e-4
-    far = np.abs(time - fit['t0']) > 2 * fit['duration']
-    assert np.std(filtered[far]) < 3e-4
 
 
 def test_background_explains_the_dip_despite_a_slow_background_trend():

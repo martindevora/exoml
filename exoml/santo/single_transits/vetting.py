@@ -25,7 +25,6 @@ aperture: it marks events whose pixels must be checked, not false positives. Wit
 a large pointing excursion linearly). These are flags: nothing here changes a status.
 """
 import numpy as np
-import pandas as pd
 
 from exoml.santo.single_transits import fit as stfit
 from exoml.santo.single_transits.ephemerides import known_transits_mask
@@ -41,9 +40,6 @@ AUXILIARY_REGRESSORS = {'centroids_x': ('motion_x', 'motion_y'), 'centroids_y': 
 FLUX_REGRESSORS = {'motion': ('motion_x', 'motion_y'), 'background': ('background_flux',)}
 AUXILIARY_FLAG_NAMES = sorted(set(AUXILIARY_FLAGS.values()) | {f"{key}_explains_dip" for key in FLUX_REGRESSORS}
                               | {'auxiliary_untested'})
-# the regressors of the flux keep only their structure at the scale of the transit: slow trends
-# (e.g. scattered light already removed from the flux by the SPOC co-trending) would dominate the fit
-FLUX_REGRESSOR_HIGH_PASS_DURATIONS = 4.0
 # background rise over the depth that explains the dip when the background event is significant
 BACKGROUND_EXPLAINS_FRACTION = 0.5
 # compact windows for the auxiliary series of long events, whose null windows do not fit
@@ -84,40 +80,11 @@ def matches_times(series_time, reference_time, tolerance):
     return np.isfinite(series_time) & (nearest <= tolerance)
 
 
-def high_pass(time, values, width_days):
-    """
-    ``values`` minus their running median over ``width_days`` (the slow component removed).
-    Each segment between gaps longer than a quarter of the width is filtered on its own, padded
-    with its point reflection at both ends, so a slope survives up to the segment edges.
-    """
-    time, values = np.asarray(time, dtype=float), np.asarray(values, dtype=float)
-    filtered = values.copy()
-    if len(time) < 3:
-        return filtered
-    breaks = np.flatnonzero(np.diff(time) > width_days / 4) + 1
-    for segment in np.split(np.arange(len(time)), breaks):
-        if len(segment) < 3:
-            continue
-        step = np.median(np.diff(time[segment]))
-        window = int(round(width_days / step)) | 1 if step > 0 else 1
-        if window < 3:
-            continue
-        pad = min(window // 2, len(segment) - 1)
-        segment_values = values[segment]
-        start, end = segment_values[0], segment_values[-1]
-        padded = np.concatenate([2 * start - segment_values[pad:0:-1], segment_values,
-                                 2 * end - segment_values[-2:-pad - 2:-1]])
-        slow = pd.Series(padded).rolling(window, center=True, min_periods=1).median().to_numpy()
-        filtered[segment] = segment_values - slow[pad:pad + len(segment)]
-    return filtered
-
-
-def interpolated_series(auxiliary, names, time, high_pass_days=None, reference_time=None, tolerance=0.0):
+def interpolated_series(auxiliary, names, time, reference_time=None, tolerance=0.0):
     """
     The ``names`` series of ``auxiliary`` interpolated on ``time``, shape ``(len(time), k)``;
-    None when any of them is missing or has too few valid values. With ``high_pass_days`` the
-    running median of that width is removed from each series first (:func:`high_pass`). With
-    ``reference_time`` (sorted) only the series cadences within ``tolerance`` of it are used.
+    None when any of them is missing or has too few valid values. With ``reference_time``
+    (sorted) only the series cadences within ``tolerance`` of it are used.
     """
     if not names or not all(name in auxiliary for name in names):
         return None
@@ -131,8 +98,6 @@ def interpolated_series(auxiliary, names, time, high_pass_days=None, reference_t
             return None
         order = np.argsort(series_time[valid])
         sorted_time, sorted_values = series_time[valid][order], series_values[valid][order]
-        if high_pass_days is not None:
-            sorted_values = high_pass(sorted_time, sorted_values, high_pass_days)
         columns.append(np.interp(time, sorted_time, sorted_values))
     return np.column_stack(columns)
 
@@ -218,7 +183,6 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
     plain = None
     for key, names in FLUX_REGRESSORS.items():
         regressors = interpolated_series(auxiliary, names, time,
-                                         high_pass_days=FLUX_REGRESSOR_HIGH_PASS_DURATIONS * fit['duration'],
                                          reference_time=flux_time, tolerance=cadence_days / 2)
         if regressors is None:
             continue
