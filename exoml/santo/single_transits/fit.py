@@ -499,7 +499,8 @@ def fixed_box_amplitude(time, values, center, duration, half_width, exposure_day
 
 
 def auxiliary_signal(time, values, fit, exposure_days, cadence_days, max_gap_days, n_positions=300, degree=2,
-                     excluded_times=(), rng=None, usable_time=None, regressors=None, side='both'):
+                     excluded_times=(), rng=None, usable_time=None, regressors=None, side='both', scan_step=None,
+                     block_size=1):
     """
     Whether an auxiliary series (centroid, pointing or background) changes during the event.
 
@@ -516,12 +517,18 @@ def auxiliary_signal(time, values, fit, exposure_days, cadence_days, max_gap_day
     amplitudes (relative to their median) on the side given by ``side``: ``'both'`` (absolute
     values), ``'greater'`` (a rise) or ``'less'`` (a drop). It is the calibrated measure: the
     null amplitudes have heavier tails than a Gaussian (1.5-6 % beyond 3 robust sigma in the
-    TOI search series), so ``sigma`` alone overstates the significance.
+    TOI search series), so ``sigma`` alone overstates the significance. With ``scan_step`` the
+    null positions scan the whole series (:func:`scan_positions`). ``p_empirical`` counts
+    ``n / block_size`` independent windows (overlapping windows are not independent, and treating
+    them as such gave long events spuriously small probabilities), which cannot go below about
+    1/100 in a sector; ``p_value`` is the tail probability of a Student t fitted to the null
+    amplitudes, which reproduces their heavy tails and extends below that floor.
 
     Returns
     -------
     dict
-        ``shift`` (amplitude in the units of the series), ``sigma``, ``p_value`` and ``n_null``.
+        ``shift`` (amplitude in the units of the series), ``sigma``, ``p_value``, ``p_empirical``
+        and ``n_null``.
     """
     time = np.asarray(time, dtype=float)
     values = np.asarray(values, dtype=float)
@@ -534,28 +541,74 @@ def auxiliary_signal(time, values, fit, exposure_days, cadence_days, max_gap_day
     time, values = time[order], values[order]
     if regressors is not None:
         regressors = regressors[valid][order]
-    empty = {'shift': np.nan, 'sigma': np.nan, 'p_value': np.nan, 'n_null': 0}
+    empty = {'shift': np.nan, 'sigma': np.nan, 'p_value': np.nan, 'p_empirical': np.nan, 'n_null': 0}
     if len(time) < degree + 5:
         return empty
     shift = fixed_box_amplitude(time, values, fit['t0'], fit['duration'], fit['half_width'], exposure_days, degree,
                                 regressors=regressors)
     if not np.isfinite(shift):
         return empty
-    positions = random_positions(time, fit['half_width'], cadence_days, max_gap_days, n_positions,
-                                 np.concatenate([[fit['t0']], np.asarray(excluded_times, dtype=float)]), rng,
-                                 usable_time)
+    excluded = np.concatenate([[fit['t0']], np.asarray(excluded_times, dtype=float)])
+    if scan_step is not None:
+        positions = scan_positions(time, fit['half_width'], scan_step, cadence_days, max_gap_days, excluded, usable_time)
+    else:
+        positions = random_positions(time, fit['half_width'], cadence_days, max_gap_days, n_positions, excluded, rng,
+                                     usable_time)
     nulls = np.array([fixed_box_amplitude(time, values, center, fit['duration'], fit['half_width'], exposure_days,
                                           degree, regressors=regressors) for center in positions])
     nulls = nulls[np.isfinite(nulls)]
     scatter = _robust_std(nulls)
     if len(nulls) < MIN_NULL_FIT or not scatter > 0:
-        return {'shift': shift, 'sigma': np.nan, 'p_value': np.nan, 'n_null': len(nulls)}
+        return {'shift': shift, 'sigma': np.nan, 'p_value': np.nan, 'p_empirical': np.nan, 'n_null': len(nulls)}
     center = np.median(nulls)
     sign = {'both': 0, 'greater': 1, 'less': -1}[side]
     event, null_values = (np.abs(values - center) if sign == 0 else sign * (values - center)
                           for values in (shift, nulls))
-    p_value = (1 + np.sum(null_values >= event)) / (1 + len(nulls))
-    return {'shift': shift, 'sigma': (shift - center) / scatter, 'p_value': float(p_value), 'n_null': len(nulls)}
+    block_size = max(1, int(block_size))
+    p_empirical = (1 + np.sum(null_values >= event) / block_size) / (1 + len(nulls) / block_size)
+    # a single light curve has too few independent windows for small empirical probabilities: a
+    # Student t fitted to the nulls models their heavy tails and gives the tail probability
+    df, t_loc, t_scale = stats.t.fit(nulls)
+    z = (shift - t_loc) / t_scale
+    if sign == 0:
+        p_value = 2 * stats.t.sf(abs(z), df)
+    else:
+        p_value = stats.t.sf(sign * z, df)
+    return {'shift': shift, 'sigma': (shift - center) / scatter, 'p_value': float(p_value),
+            'p_empirical': float(p_empirical), 'n_null': len(nulls)}
+
+
+def compact_beta(time, flux, fit, exposure_days, cadence_days, max_gap_days, excluded_times=(), usable_time=None,
+                 window_durations=2.0, degree=1):
+    """
+    Red-noise factor from compact windows: the S/N of a box of the event duration fitted with a
+    linear baseline within ``window_durations`` durations of regularly scanned centers. For long
+    events the windows of the null search (with the baseline of the whole duration grid) do not
+    fit between the gaps of the light curve; these shorter ones do. ``beta`` is the robust
+    scatter of those S/N values (1 for white noise, floored at 1), NaN without 30 windows.
+    """
+    duration = fit['duration']
+    half_width = window_durations * duration
+    step = max(duration / 2, cadence_days)
+    excluded = np.concatenate([[fit['t0']], np.asarray(excluded_times, dtype=float)])
+    positions = scan_positions(time, half_width, step, cadence_days, max_gap_days, excluded, usable_time)
+    snrs = []
+    for center in positions:
+        window = np.abs(time - center) <= half_width
+        tw, fw = time[window], flux[window]
+        box = box_fractions(tw, [center], [duration], exposure_days)[:, 0]
+        if len(tw) < degree + 5 or np.sum(box) < 3:
+            continue
+        design = np.column_stack([np.vander((tw - center) / half_width, degree + 1), box])
+        coefficients, *_ = np.linalg.lstsq(design, fw / np.median(fw), rcond=None)
+        residuals = fw / np.median(fw) - design @ coefficients
+        covariance = np.linalg.pinv(design.T @ design)
+        error = _robust_std(residuals) * np.sqrt(covariance[-1, -1])
+        if error > 0:
+            snrs.append(coefficients[-1] / error)
+    if len(snrs) < MIN_NULL_FIT:
+        return np.nan
+    return max(1.0, _robust_std(np.array(snrs)))
 
 
 def roche_period(star_mass, star_radius, planet_density=5500.0):
@@ -816,7 +869,42 @@ def alternative_models(time, flux, fit, exposure_days, cadence_days, degree=2, b
                                    'bump_side': side,
                                    'depth_ratio_with_bump': float(-coefficients[0] / depth) if depth > 0 else np.nan})
     result.update(adjacent_level_change(tw, fw, t0, duration, depth, sigma))
+    result.update(window_variability(time, flux, t0, duration, depth, fit['sigma']))
     return result
+
+
+def window_variability(time, flux, t0, duration, depth, sigma, span_durations=6.0, degree=2, min_bins=6):
+    """
+    Variability of the star around the event at the scale of its duration: the flux within
+    ``span_durations`` durations of the event and outside the transit (one duration at each
+    side of the center), with a polynomial of ``degree`` removed (slow trends) and binned to one
+    duration. A dip as deep as the oscillations of the star around it (e.g. a pulsator or a
+    fast rotator) cannot be told apart from them.
+
+    Returns
+    -------
+    dict
+        ``variability_ratio`` (5-95 percentile range of the binned flux over the depth) and
+        ``variability_excess`` (variance of the binned flux over the white-noise variance of a
+        bin: about 1 for white noise).
+    """
+    empty = {'variability_ratio': np.nan, 'variability_excess': np.nan}
+    time, flux = np.asarray(time, dtype=float), np.asarray(flux, dtype=float)
+    region = np.abs(time - t0) <= span_durations * duration
+    outside = region & (np.abs(time - t0) > duration)
+    if not depth > 0 or not sigma > 0 or np.sum(outside) < 3 * min_bins:
+        return empty
+    to, fo = time[outside], flux[outside] / np.median(flux[outside])
+    fo = fo - np.polyval(np.polyfit((to - t0) / (span_durations * duration), fo, degree), (to - t0) / (span_durations * duration))
+    edges = np.arange(t0 - span_durations * duration, t0 + span_durations * duration + duration, duration)
+    index = np.digitize(to, edges)
+    bins = [(np.mean(fo[index == i]), np.sum(index == i)) for i in np.unique(index) if np.sum(index == i) >= 3]
+    if len(bins) < min_bins:
+        return empty
+    means = np.array([mean for mean, _ in bins])
+    counts = np.array([count for _, count in bins])
+    return {'variability_ratio': float((np.percentile(means, 95) - np.percentile(means, 5)) / depth),
+            'variability_excess': float(np.var(means) / np.mean(sigma ** 2 / counts))}
 
 
 def adjacent_level_change(time, flux, t0, duration, depth, sigma):
@@ -850,7 +938,8 @@ def adjacent_level_change(time, flux, t0, duration, depth, sigma):
             'level_change_kind': kind}
 
 
-def morphology_flags(alternatives, bump_snr_threshold=5.0, level_change_ratio=1.0, level_change_snr=3.0):
+def morphology_flags(alternatives, bump_snr_threshold=5.0, level_change_ratio=1.0, level_change_snr=3.0,
+                     variability_ratio=0.75, variability_excess=10.0):
     """
     ``bump_adjacent`` when the brightening next to the event found by
     :func:`alternative_models` is more significant than ``bump_snr_threshold``, or at least as
@@ -858,6 +947,12 @@ def morphology_flags(alternatives, bump_snr_threshold=5.0, level_change_ratio=1.
     ``level_change`` when the flux level right next to the event changes by at least
     ``level_change_ratio`` times the depth with a significance above ``level_change_snr``
     (:func:`adjacent_level_change`): a dip next to a rise, a fall or on a step of its own size.
+    ``variability`` when the star oscillates around the event with a range at least
+    ``variability_ratio`` times the depth and the oscillation is real (binned variance at
+    least ``variability_excess`` times the white-noise one; :func:`window_variability`). On the
+    38 visually accepted events of the previous search the variability excess is at most 7 and
+    the rule flags one (already rejected), while the minima of a 5 h pulsator reach 16-78 times
+    with a range of 0.8-1.2 depths.
     On the 39 events of the published search accepted visually and fitted here, the
     level-change rule flags only one, already flagged as ``bump_adjacent``.
 
@@ -875,4 +970,7 @@ def morphology_flags(alternatives, bump_snr_threshold=5.0, level_change_ratio=1.
     if alternatives.get('level_change_ratio', np.nan) >= level_change_ratio and \
             alternatives.get('level_change_snr', np.nan) > level_change_snr:
         flags.append('level_change')
+    if alternatives.get('variability_ratio', np.nan) >= variability_ratio and \
+            alternatives.get('variability_excess', np.nan) >= variability_excess:
+        flags.append('variability')
     return flags

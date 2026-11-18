@@ -231,3 +231,28 @@ def test_transits_need_a_duration_of_margin_to_the_segment_edges():
     segmented = time[(time < 1.0) | (time > 1.5)]
     assert not transit_is_complete(segmented, 1.62, duration, max_gap)
     assert transit_is_complete(segmented, 1.7, duration, max_gap)
+
+
+def test_a_dip_among_oscillations_of_its_size_is_variability():
+    duration = 2 / 24
+    time, flux = _light_curve(0, [], duration, sigma=1e-3, seed=13)
+    # a 5 h oscillation of 20 ppt peak to peak: its minimum looks like a 20 ppt dip
+    pulsating = flux + 1e-2 * np.sin(2 * np.pi * (time - 10.0) / (5 / 24) + np.pi / 2)
+    fit = fit_event(time, pulsating, 10.0 + 2.5 / 24, duration, CADENCE, CADENCE)
+    alternatives = alternative_models(time, pulsating, fit, CADENCE, CADENCE)
+    assert alternatives['variability_excess'] > 10 and 'variability' in morphology_flags(alternatives)
+    clean_time, clean = _light_curve(4e-3, [10.0], duration, sigma=1e-3, seed=12)
+    clean_fit = fit_event(clean_time, clean, 10.0, duration, CADENCE, CADENCE)
+    assert 'variability' not in morphology_flags(alternative_models(clean_time, clean, clean_fit, CADENCE, CADENCE))
+
+
+def test_compact_beta_measures_red_noise_of_long_events():
+    from exoml.santo.single_transits.fit import compact_beta
+    rng = np.random.default_rng(3)
+    time = np.arange(0, 20, CADENCE)
+    white = 1 + rng.normal(0, 1e-3, len(time))
+    red = white + 1e-3 * np.convolve(rng.normal(0, 1, len(time)), np.ones(60) / np.sqrt(60), mode='same')
+    for flux, low, high in ((white, 1.0, 1.3), (red, 1.5, 10)):
+        fit = fit_event(time, flux - 3e-3 * box_fractions(time, [10.0], [6 / 24], CADENCE)[:, 0], 10.0, 6 / 24,
+                        CADENCE, CADENCE)
+        assert low <= compact_beta(time, flux, fit, CADENCE, CADENCE, 1200 / 86400) <= high

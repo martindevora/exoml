@@ -110,7 +110,7 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
         regressors (a significance threshold instead flags the weak dips that cross it by
         chance: 42 of 451 TOI search candidates, most keeping 70-100 % of their depth).
     n_positions : int
-        Null positions per series.
+        Unused: the null positions scan the whole series every half duration.
 
     Returns
     -------
@@ -119,6 +119,10 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
     """
     rng = np.random.default_rng(rng)
     known_transits = list(known_transits)
+    # null windows scanned every half duration; boxes closer than two durations share data, so
+    # four consecutive windows count as one independent window
+    scan_step = max(fit['duration'] / 2, cadence_days)
+    block_size = int(np.ceil(2 * fit['duration'] / scan_step))
     columns, flags = {}, []
     for name, (series_time, series_values) in auxiliary.items():
         series_time = np.asarray(series_time, dtype=float)
@@ -132,7 +136,8 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
                                         max_gap_days, n_positions=n_positions, excluded_times=other_event_times,
                                         rng=rng, usable_time=np.sort(series_time[valid]),
                                         regressors=None if regressors is None else regressors[keep],
-                                        side=AUXILIARY_SIGNS.get(name, 'both'))
+                                        side=AUXILIARY_SIGNS.get(name, 'both'), scan_step=scan_step,
+                                        block_size=block_size)
         columns.update({f"{name}_shift": signal['shift'], f"{name}_sigma": signal['sigma'],
                         f"{name}_p": signal['p_value']})
         flag = AUXILIARY_FLAGS.get(name, f"{name}_event")
@@ -149,13 +154,15 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
         if plain is None:
             plain = stfit.auxiliary_signal(time, flux, fit, exposure_days, cadence_days, max_gap_days,
                                            n_positions=n_positions, excluded_times=other_event_times, rng=rng,
-                                           usable_time=usable_time, side='less')
+                                           usable_time=usable_time, side='less', scan_step=scan_step,
+                                           block_size=block_size)
             columns['depth_box_p'] = plain['p_value']
         if not plain['shift'] < 0:
             continue
         decorrelated = stfit.auxiliary_signal(time, flux, fit, exposure_days, cadence_days, max_gap_days,
                                               n_positions=n_positions, excluded_times=other_event_times, rng=rng,
-                                              usable_time=usable_time, regressors=regressors, side='less')
+                                              usable_time=usable_time, regressors=regressors, side='less',
+                                              scan_step=scan_step, block_size=block_size)
         fraction = decorrelated['shift'] / plain['shift']
         columns.update({f"depth_without_{key}_ppt": -decorrelated['shift'] * 1e3,
                         f"depth_without_{key}_p": decorrelated['p_value'], f"{key}_depth_fraction": fraction})

@@ -20,7 +20,7 @@ from exoml.santo.single_transits.selection import default_max_gap_s
 from exoml.santo.single_transits.vetting import vet_auxiliary
 
 STATUSES = ('candidate', 'known_transit', 'roche', 'excluded_by_data', 'periodic', 'morphology',
-            'low_significance', 'fit_failed', 'duplicate', 'incomplete_transit')
+            'low_significance', 'fit_failed', 'duplicate', 'incomplete_transit', 'like_rejected')
 
 
 @dataclass(frozen=True)
@@ -206,6 +206,36 @@ def period_constraints(time, flux, fit, star, beta, exposure_days, cadence_days,
     return columns, flags, status, periods, allowed
 
 
+REJECTED_LIKE_STATUSES = ('periodic', 'morphology')
+
+
+def similar_to_rejected_events(statuses, depths, durations, min_events=5, min_fraction=0.5, tolerance=1.5):
+    """
+    Events of one light curve that look like the ones already rejected in it: when at least
+    ``min_events`` of its fitted events were rejected as periodic or by their morphology and
+    they are at least ``min_fraction`` of them, the remaining events whose depth and duration
+    lie within ``tolerance`` times the range of the rejected ones are the same phenomenon (e.g.
+    the minima of a pulsator, judged one by one, fall on either side of the thresholds).
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean per event.
+    """
+    statuses = np.asarray(statuses, dtype=object)
+    depths, durations = np.asarray(depths, dtype=float), np.asarray(durations, dtype=float)
+    fitted = np.isfinite(depths) & np.isfinite(durations) & (depths > 0)
+    rejected = fitted & np.isin(statuses, REJECTED_LIKE_STATUSES)
+    similar = np.zeros(len(statuses), dtype=bool)
+    if np.sum(rejected) < min_events or np.sum(rejected) < min_fraction * np.sum(fitted):
+        return similar
+    depth_range = (np.min(depths[rejected]) / tolerance, np.max(depths[rejected]) * tolerance)
+    duration_range = (np.min(durations[rejected]) / tolerance, np.max(durations[rejected]) * tolerance)
+    similar = fitted & ~rejected & (depths >= depth_range[0]) & (depths <= depth_range[1]) & \
+        (durations >= duration_range[0]) & (durations <= duration_range[1])
+    return similar
+
+
 def duplicate_events(t0s, durations, priorities):
     """
     Events of one light curve whose fits ended on the same transit (SANTO can split one dip
@@ -381,8 +411,16 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     block_size = int(np.ceil(correlation_days / scan_step)) if options.null_scan else 1
     significance = stfit.false_alarm_statistics(fit['snr'], null, len(time) * cadence_days, duration_guess,
                                                 rng=seed, block_size=block_size)
-    beta = significance['beta'] if np.isfinite(significance['beta']) else 1.0
-    significance_columns = {'snr': fit['snr'], 'beta': beta, 'snr_red': fit['snr'] / beta,
+    beta = significance['beta']
+    beta_source = 'nulls'
+    if not np.isfinite(beta):
+        # long events: the null windows do not fit between the gaps; use compact windows
+        beta = stfit.compact_beta(time, flux, fit, exposure_days, cadence_days, max_gap_days,
+                                  excluded_times=other_event_times, usable_time=usable_time)
+        beta_source = 'compact'
+    if not np.isfinite(beta):
+        beta, beta_source = 1.0, 'none'
+    significance_columns = {'snr': fit['snr'], 'beta': beta, 'beta_source': beta_source, 'snr_red': fit['snr'] / beta,
                             **{key: value for key, value in significance.items() if key != 'beta'}}
     if options.significance_only:
         result.update({'t0': fit['t0'], 'duration_h': fit['duration'] * 24, 'depth_ppt': fit['depth'] * 1e3,
@@ -406,6 +444,8 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     flags = (['grid_edge'] if fit['grid_edge'] else []) + morphology
     if significance['n_null'] == 0:
         flags.append('no_null')
+    if beta_source != 'nulls':
+        flags.append('compact_beta' if beta_source == 'compact' else 'no_beta')
     flags += auxiliary_flags
     if secondary is not None:
         flags.append('secondary_phase')

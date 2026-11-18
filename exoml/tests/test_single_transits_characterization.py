@@ -264,3 +264,13 @@ def test_an_event_at_phase_half_deeper_than_the_known_transit_is_not_its_seconda
     assert 'secondary_phase' in result['flags'] and 'deeper_than_primary' in result['flags']
     # tolerance max(0.1 d, known transit duration) at each side of phase 0.5
     assert 4 < result['secondary_depth_ratio'] < 6 and abs(result['secondary_chance'] - 2 * 0.1 / 16) < 1e-6
+
+
+def test_events_like_the_rejected_ones_of_their_light_curve():
+    from exoml.santo.single_transits import similar_to_rejected_events
+    statuses = ['periodic'] * 5 + ['morphology', 'candidate', 'candidate', 'known_transit']
+    depths = [50, 55, 60, 52, 58, 61, 57, 3, np.nan]
+    durations = [1.8, 2.0, 1.9, 1.7, 2.1, 2.0, 2.2, 3.0, np.nan]
+    assert list(similar_to_rejected_events(statuses, depths, durations)) == [False] * 6 + [True, False, False]
+    # too few rejected events: nothing is marked
+    assert not np.any(similar_to_rejected_events(statuses[3:], depths[3:], durations[3:]))

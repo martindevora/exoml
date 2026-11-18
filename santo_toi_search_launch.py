@@ -20,7 +20,8 @@ observed. ``candidates.csv`` lists every event with its ``status``: ``candidate`
 ``known_transit`` (the TOI catalog used now has a transit there), ``roche``, ``excluded_by_data``,
 ``periodic``, ``morphology`` (a significant brightening next to the dip, i.e. the dip is
 the decrease after an increase; disabled with ``--keep-morphology``), ``low_significance``
-(only with the optional significance cuts), ``fit_failed``, ``incomplete_transit`` (the fitted
+(only with the optional significance cuts), ``fit_failed``, ``like_rejected`` (like the events
+rejected as periodic or by morphology in the same light curve), ``incomplete_transit`` (the fitted
 transit and half a duration at each side are not fully covered by data), ``duplicate`` (fitted to the same
 transit as another event of the light curve, ``duplicate_of``) or ``error``.
 
@@ -51,6 +52,7 @@ import pandas as pd
 from exoml.santo.santo_predict_generator import load_prediction_file
 from exoml.santo.single_transits import CharacterizationOptions, StarParameters, characterize_event, \
     duplicate_events, event_seed, AUXILIARY_COLUMNS, AUXILIARY_FLAG_NAMES, auxiliary_from_lc_data, \
+    similar_to_rejected_events, \
     known_transits_from_archive, known_transits_from_tois, known_transits_mask, momentum_dump_times, select_event
 from exoml.santo.single_transits.plots import characterization_title, plot_auxiliary, plot_characterization, \
     plot_event, plot_significance
@@ -474,6 +476,25 @@ def _fit_task(task):
                 'status': 'error', 'flags': repr(e)}
 
 
+def mark_like_rejected(candidates_df):
+    """
+    Candidates of a light curve whose depth and duration match the events already rejected in
+    it as periodic or by morphology get ``status = 'like_rejected'``
+    (``similar_to_rejected_events``).
+    """
+    if len(candidates_df) == 0 or 'depth_ppt' not in candidates_df:
+        return candidates_df
+    candidates_df = candidates_df.copy()
+    for _, target_df in candidates_df.groupby('target_file'):
+        similar = similar_to_rejected_events(target_df['status'], target_df['depth_ppt'], target_df['duration_h'])
+        indexes = target_df.index[similar & (target_df['status'] == 'candidate').to_numpy()]
+        candidates_df.loc[indexes, 'status'] = 'like_rejected'
+    marked = int(np.sum(candidates_df['status'] == 'like_rejected'))
+    if marked > 0:
+        logging.info(f"{marked} candidates like the events rejected in their light curves marked as like_rejected")
+    return candidates_df
+
+
 def fit_stage(args):
     selection_df = pd.read_csv(f"{args.out_dir}/vetting_selection.csv")
     events_df = selection_df.loc[selection_df['reason'] == 'kept']
@@ -520,7 +541,7 @@ def fit_stage(args):
         for task in tasks:
             rows.append(_fit_task(task))
             pd.DataFrame(rows).to_csv(candidates_file, index=False)
-    candidates_df = mark_duplicates(pd.DataFrame(rows))
+    candidates_df = mark_like_rejected(mark_duplicates(pd.DataFrame(rows)))
     candidates_df.to_csv(candidates_file, index=False)
     if len(candidates_df) > 0:
         logging.info(f"Fit stage finished: {candidates_df['status'].value_counts().to_dict()}")
