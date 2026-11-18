@@ -5,6 +5,7 @@ from exoml.santo.single_transits.ephemerides import KnownTransit, close_to_known
     known_transits_mask, near_secondary_eclipse
 from exoml.santo.single_transits.regions import boolean_regions, classify_regions, detect_events, \
     local_transit_statistics, score_extent
+from exoml.santo.single_transits.vetting import high_pass, vet_auxiliary
 from exoml.santo.single_transits.selection import event_window, has_gaps, has_momentum_dump, momentum_dump_times, \
     select_event
 
@@ -194,3 +195,59 @@ def test_published_planets_use_their_own_tolerance():
     # a TOI with the same ephemeris keeps the global tolerance of 0.1 d
     toi = [KnownTransit(epoch=100.0, period=1.75, duration=0.8 / 24, name='TOI')]
     assert close_to_known_transit(t0, toi, tolerance_days=0.1).name == 'TOI'
+
+
+def _background_case(slow_trend, seed=5):
+    """Flux whose dip is a background bump on top of a slow background trend."""
+    rng = np.random.default_rng(seed)
+    cadence = 600 / 86400
+    time = np.arange(0, 12, cadence)
+    t0, duration, depth = 6.0, 0.25, 2e-3
+    # a W-shaped bump inside the transit, which a box cannot follow but the background can
+    phase = (time - t0) / duration
+    bump = np.where(np.abs(phase) < 0.5, depth * (1 + 0.5 * np.cos(4 * np.pi * phase)), 0.0)
+    background = slow_trend * (time - t0) ** 2 + bump + rng.normal(0, 1e-4, len(time))
+    flux = 1 - bump + rng.normal(0, 3e-4, len(time))
+    fit = {'t0': t0, 'duration': duration, 'depth': depth, 'half_width': 3 * duration}
+    return time, flux, fit, {'background_flux': (time, background)}, cadence
+
+
+def test_high_pass_removes_the_slow_trend_and_keeps_the_transit_scale_bump():
+    time, _, fit, auxiliary, cadence = _background_case(slow_trend=1e-3)
+    filtered = high_pass(time, auxiliary['background_flux'][1], 4 * fit['duration'])
+    inside = np.abs(time - fit['t0']) < fit['duration'] / 2
+    assert abs(np.mean(filtered[inside]) - fit['depth']) < 3e-4
+    far = np.abs(time - fit['t0']) > 2 * fit['duration']
+    assert np.std(filtered[far]) < 3e-4
+
+
+def test_background_explains_the_dip_despite_a_slow_background_trend():
+    time, flux, fit, auxiliary, cadence = _background_case(slow_trend=1e-3)
+    columns, flags = vet_auxiliary(time, flux, fit, auxiliary, cadence, cadence, 0.25, rng=0)
+    assert 'background_explains_dip' in flags
+    assert columns['background_depth_fraction'] < 0.5
+
+
+def test_auxiliary_series_without_null_windows_are_flagged_untested():
+    time, flux, fit, auxiliary, cadence = _background_case(slow_trend=0.0)
+    keep = np.abs(time - fit['t0']) < 1.0
+    columns, flags = vet_auxiliary(time[keep], flux[keep], fit,
+                                   {'background_flux': (time[keep], auxiliary['background_flux'][1][keep])},
+                                   cadence, cadence, 0.25, rng=0)
+    assert 'auxiliary_untested' in flags
+    assert columns['background_flux_compact']
+
+
+def test_a_significant_background_rise_as_deep_as_the_dip_explains_it_even_with_a_box_shape():
+    rng = np.random.default_rng(7)
+    cadence = 600 / 86400
+    time = np.arange(0, 12, cadence)
+    fit = {'t0': 6.0, 'duration': 0.25, 'depth': 2e-3, 'half_width': 0.75}
+    # box-shaped: collinear with the transit box, so the regression keeps the depth
+    bump = np.where(np.abs(time - fit['t0']) < fit['duration'] / 2, fit['depth'], 0.0)
+    flux = 1 - bump + rng.normal(0, 3e-4, len(time))
+    background = bump + rng.normal(0, 1e-4, len(time))
+    columns, flags = vet_auxiliary(time, flux, fit, {'background_flux': (time, background)}, cadence, cadence,
+                                   0.25, rng=0)
+    assert 'background_event' in flags and 'background_explains_dip' in flags
+    assert columns['background_fraction'] > 0.5

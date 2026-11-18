@@ -25,6 +25,7 @@ aperture: it marks events whose pixels must be checked, not false positives. Wit
 a large pointing excursion linearly). These are flags: nothing here changes a status.
 """
 import numpy as np
+import pandas as pd
 
 from exoml.santo.single_transits import fit as stfit
 from exoml.santo.single_transits.ephemerides import known_transits_mask
@@ -38,8 +39,16 @@ AUXILIARY_SIGNS = {'background_flux': 'greater'}
 AUXILIARY_REGRESSORS = {'centroids_x': ('motion_x', 'motion_y'), 'centroids_y': ('motion_x', 'motion_y')}
 # series fitted as linear regressors of the flux, to test whether the dip survives them
 FLUX_REGRESSORS = {'motion': ('motion_x', 'motion_y'), 'background': ('background_flux',)}
-AUXILIARY_FLAG_NAMES = sorted(set(AUXILIARY_FLAGS.values()) | {f"{key}_explains_dip" for key in FLUX_REGRESSORS})
-AUXILIARY_COLUMNS = [f"{name}_{suffix}" for name in AUXILIARY_SERIES for suffix in ('shift', 'sigma', 'p')] + \
+AUXILIARY_FLAG_NAMES = sorted(set(AUXILIARY_FLAGS.values()) | {f"{key}_explains_dip" for key in FLUX_REGRESSORS}
+                              | {'auxiliary_untested'})
+# the regressors of the flux keep only their structure at the scale of the transit: slow trends
+# (e.g. scattered light already removed from the flux by the SPOC co-trending) would dominate the fit
+FLUX_REGRESSOR_HIGH_PASS_DURATIONS = 4.0
+# background rise over the depth that explains the dip when the background event is significant
+BACKGROUND_EXPLAINS_FRACTION = 0.5
+# compact windows for the auxiliary series of long events, whose null windows do not fit
+COMPACT_HALF_WIDTH_DURATIONS = 2.0
+AUXILIARY_COLUMNS = [f"{name}_{suffix}" for name in AUXILIARY_SERIES for suffix in ('shift', 'sigma', 'p', 'compact')] + \
     [f"{name}_decorrelated" for name in AUXILIARY_REGRESSORS] + ['background_fraction', 'depth_box_p'] + \
     [f"{column}" for key in FLUX_REGRESSORS
      for column in (f"depth_without_{key}_ppt", f"depth_without_{key}_p", f"{key}_depth_fraction")]
@@ -65,10 +74,39 @@ def auxiliary_from_lc_data(lc_data):
     return series
 
 
-def interpolated_series(auxiliary, names, time):
+def high_pass(time, values, width_days):
+    """
+    ``values`` minus their running median over ``width_days`` (the slow component removed).
+    Each segment between gaps longer than a quarter of the width is filtered on its own, padded
+    with its point reflection at both ends, so a slope survives up to the segment edges.
+    """
+    time, values = np.asarray(time, dtype=float), np.asarray(values, dtype=float)
+    filtered = values.copy()
+    if len(time) < 3:
+        return filtered
+    breaks = np.flatnonzero(np.diff(time) > width_days / 4) + 1
+    for segment in np.split(np.arange(len(time)), breaks):
+        if len(segment) < 3:
+            continue
+        step = np.median(np.diff(time[segment]))
+        window = int(round(width_days / step)) | 1 if step > 0 else 1
+        if window < 3:
+            continue
+        pad = min(window // 2, len(segment) - 1)
+        segment_values = values[segment]
+        start, end = segment_values[0], segment_values[-1]
+        padded = np.concatenate([2 * start - segment_values[pad:0:-1], segment_values,
+                                 2 * end - segment_values[-2:-pad - 2:-1]])
+        slow = pd.Series(padded).rolling(window, center=True, min_periods=1).median().to_numpy()
+        filtered[segment] = segment_values - slow[pad:pad + len(segment)]
+    return filtered
+
+
+def interpolated_series(auxiliary, names, time, high_pass_days=None):
     """
     The ``names`` series of ``auxiliary`` interpolated on ``time``, shape ``(len(time), k)``;
-    None when any of them is missing or has too few valid values.
+    None when any of them is missing or has too few valid values. With ``high_pass_days`` the
+    running median of that width is removed from each series first (:func:`high_pass`).
     """
     if not names or not all(name in auxiliary for name in names):
         return None
@@ -79,7 +117,10 @@ def interpolated_series(auxiliary, names, time):
         if np.sum(valid) < 10:
             return None
         order = np.argsort(series_time[valid])
-        columns.append(np.interp(time, series_time[valid][order], series_values[valid][order]))
+        sorted_time, sorted_values = series_time[valid][order], series_values[valid][order]
+        if high_pass_days is not None:
+            sorted_values = high_pass(sorted_time, sorted_values, high_pass_days)
+        columns.append(np.interp(time, sorted_time, sorted_values))
     return np.column_stack(columns)
 
 
@@ -132,14 +173,24 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
         regressors = interpolated_series(auxiliary, AUXILIARY_REGRESSORS.get(name, ()), series_time)
         if name in AUXILIARY_REGRESSORS:
             columns[f"{name}_decorrelated"] = regressors is not None
-        signal = stfit.auxiliary_signal(series_time[keep], series_values[keep], fit, exposure_days, cadence_days,
-                                        max_gap_days, n_positions=n_positions, excluded_times=other_event_times,
-                                        rng=rng, usable_time=np.sort(series_time[valid]),
-                                        regressors=None if regressors is None else regressors[keep],
-                                        side=AUXILIARY_SIGNS.get(name, 'both'), scan_step=scan_step,
-                                        block_size=block_size)
+        def test(window_fit):
+            return stfit.auxiliary_signal(series_time[keep], series_values[keep], window_fit, exposure_days,
+                                          cadence_days, max_gap_days, n_positions=n_positions,
+                                          excluded_times=other_event_times, rng=rng,
+                                          usable_time=np.sort(series_time[valid]),
+                                          regressors=None if regressors is None else regressors[keep],
+                                          side=AUXILIARY_SIGNS.get(name, 'both'), scan_step=scan_step,
+                                          block_size=block_size)
+        signal = test(fit)
+        compact = False
+        if not np.isfinite(signal['p_value']):
+            # long events: the null windows with the baseline of the whole duration grid do not fit
+            signal = test({**fit, 'half_width': COMPACT_HALF_WIDTH_DURATIONS * fit['duration']})
+            compact = True
+        if not np.isfinite(signal['p_value']) and 'auxiliary_untested' not in flags:
+            flags.append('auxiliary_untested')
         columns.update({f"{name}_shift": signal['shift'], f"{name}_sigma": signal['sigma'],
-                        f"{name}_p": signal['p_value']})
+                        f"{name}_p": signal['p_value'], f"{name}_compact": compact})
         flag = AUXILIARY_FLAGS.get(name, f"{name}_event")
         n_series = sum(AUXILIARY_FLAGS.get(other, f"{other}_event") == flag for other in auxiliary)
         if signal['p_value'] < false_flag_rate / n_series and flag not in flags:
@@ -148,7 +199,8 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
             columns['background_fraction'] = signal['shift'] / fit['depth']
     plain = None
     for key, names in FLUX_REGRESSORS.items():
-        regressors = interpolated_series(auxiliary, names, time)
+        regressors = interpolated_series(auxiliary, names, time,
+                                         high_pass_days=FLUX_REGRESSOR_HIGH_PASS_DURATIONS * fit['duration'])
         if regressors is None:
             continue
         if plain is None:
@@ -172,4 +224,9 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
             explained = explained and columns.get('background_flux_shift', np.nan) > 0
         if explained:
             flags.append(f"{key}_explains_dip")
+    # a background rise of at least half the depth at the same time as the dip explains it even when
+    # the regression cannot separate them (a rise that follows the box shape is collinear with it)
+    if ('background_event' in flags and columns.get('background_fraction', np.nan) >= BACKGROUND_EXPLAINS_FRACTION
+            and 'background_explains_dip' not in flags):
+        flags.append('background_explains_dip')
     return columns, flags
