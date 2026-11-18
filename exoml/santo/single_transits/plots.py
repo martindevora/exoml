@@ -35,9 +35,11 @@ def plot_event(time, flux, min_index, max_index, it_start, it_end, title, file, 
 
 def characterization_title(name, characterized):
     result = characterized.result
+    # events stopped before the significance (e.g. an incomplete transit) have no S/N values
     return (f"{name} T0={result['t0']:.4f} T14={result['duration_h']:.2f} h depth={result['depth_ppt']:.2f} ppt "
-            f"S/N={result['snr']:.1f} S/N_red={result['snr_red']:.1f} FAP={result.get('fap_upper', np.nan):.2g} "
-            f"N_false={result.get('expected_false', np.nan):.2g} status={result['status']}")
+            f"S/N={result.get('snr', np.nan):.1f} S/N_red={result.get('snr_red', np.nan):.1f} "
+            f"FAP={result.get('fap_upper', np.nan):.2g} N_false={result.get('expected_false', np.nan):.2g} "
+            f"status={result['status']}")
 
 
 def plot_significance(snr_max, result, file, title=None, expected_false_threshold=None):
