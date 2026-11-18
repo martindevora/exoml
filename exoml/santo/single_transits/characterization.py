@@ -2,8 +2,10 @@
 Characterization of one SANTO single-transit event: the stage after the selection rules.
 
 :func:`characterize_event` takes a light curve, the SANTO scores and the event found by
-``regions`` and returns its fitted parameters, significance, morphology checks, planet
-radius, allowed periods and a status. It knows nothing about catalogs or files: the TOI
+``regions`` and returns its fitted parameters, significance, shape test, auxiliary-series checks, planet
+radius, allowed periods and a status. The status only holds the a priori rules (known
+transit, fit failure, incomplete transit, Roche limit); the calibrated vetoes are applied
+afterwards by :mod:`decision` from the measured statistics. It knows nothing about catalogs or files: the TOI
 search launcher and SHERLOCK convert their own inputs to :class:`KnownTransit`,
 :class:`StarParameters` and arrays.
 """
@@ -19,8 +21,8 @@ from exoml.santo.single_transits.regions import score_extent
 from exoml.santo.single_transits.selection import default_max_gap_s
 from exoml.santo.single_transits.vetting import vet_auxiliary
 
-STATUSES = ('candidate', 'known_transit', 'roche', 'excluded_by_data', 'periodic', 'morphology',
-            'low_significance', 'fit_failed', 'duplicate', 'incomplete_transit', 'like_rejected')
+STATUSES = ('candidate', 'known_transit', 'roche', 'low_significance', 'fit_failed', 'duplicate',
+            'incomplete_transit')
 
 
 @dataclass(frozen=True)
@@ -60,8 +62,6 @@ class CharacterizationOptions:
     b_max : float or None
         Maximum impact parameter of the period sampling; every transiting geometry,
         grazing included, when ``None`` (see :func:`fit.sample_periods`).
-    reject_morphology : bool
-        Events flagged ``bump_adjacent`` get ``status = 'morphology'``.
     min_snr_red, max_expected_false : float or None
         Optional significance cuts (``status = 'low_significance'``).
     exposure_s : float or None
@@ -100,7 +100,6 @@ class CharacterizationOptions:
     injections: int = 100
     period_samples: int = 20000
     b_max: float = None
-    reject_morphology: bool = True
     min_snr_red: float = None
     max_expected_false: float = None
     exposure_s: float = None
@@ -123,29 +122,6 @@ class CharacterizedEvent:
     null: dict = None
 
 
-MAX_EXPECTED_FALSE = 0.1
-
-
-def is_single_transit_candidate(result, max_expected_false=MAX_EXPECTED_FALSE):
-    """
-    The single-transit candidate rule: a characterized event (``status = 'candidate'``)
-    whose light curve would produce an equally significant noise event less than
-    ``max_expected_false`` times (``expected_false``), and whose dip is not explained by the
-    pointing or the background (``*_explains_dip`` flags, see :mod:`vetting`). The other flags
-    are warnings for the follow-up, not reasons to reject the event.
-
-    Parameters
-    ----------
-    result : dict or pandas.Series
-        A :class:`CharacterizedEvent` result (or a row of a table of them).
-    """
-    flags = result.get('flags', '')
-    flags = flags if isinstance(flags, str) else ''
-    expected_false = result.get('expected_false', np.nan)
-    return bool(result.get('status') == 'candidate' and np.isfinite(expected_false)
-                and expected_false < max_expected_false and 'explains_dip' not in flags)
-
-
 def period_constraints(time, flux, fit, star, beta, exposure_days, cadence_days, options, rng=None):
     """
     Planet radius and orbital periods of a fitted event (see :func:`fit.sample_periods` and
@@ -158,9 +134,11 @@ def period_constraints(time, flux, fit, star, beta, exposure_days, cadence_days,
     Returns
     -------
     (dict, list, str or None, numpy.ndarray, numpy.ndarray)
-        The columns, the flags (``possible_repeat``, ``grazing`` or ``no_star``), the status
-        (``'roche'``, ``'periodic'``, ``'excluded_by_data'`` or None), and the sampled and
-        allowed periods.
+        The columns, the flags (``possible_repeat``, ``grazing``, ``no_star``, and
+        ``periodic`` or ``excluded_by_data`` when no sampled period is allowed: another transit
+        would be in the data, or the data exclude every period), the status (``'roche'`` or
+        None) and the sampled and allowed periods. ``f_single`` is the statistic that the
+        calibrated vetting thresholds.
     """
     columns, flags, status = {}, [], None
     periods, allowed = np.array([]), np.array([])
@@ -198,7 +176,7 @@ def period_constraints(time, flux, fit, star, beta, exposure_days, cadence_days,
     if not np.any(physical):
         status = 'roche'
     elif len(allowed) == 0:
-        status = 'periodic' if fractions['f_repeat'] > 0 else 'excluded_by_data'
+        flags.append('periodic' if fractions['f_repeat'] > 0 else 'excluded_by_data')
     if fractions['f_repeat'] >= 0.01:
         flags.append('possible_repeat')
     if len(allowed) > 0 and fractions['f_grazing'] > 0.5:
@@ -206,27 +184,23 @@ def period_constraints(time, flux, fit, star, beta, exposure_days, cadence_days,
     return columns, flags, status, periods, allowed
 
 
-REJECTED_LIKE_STATUSES = ('periodic', 'morphology')
-
-
-def similar_to_rejected_events(statuses, depths, durations, min_events=5, min_fraction=0.5, tolerance=1.5):
+def similar_to_rejected_events(rejected, depths, durations, min_events=5, min_fraction=0.5, tolerance=1.5):
     """
-    Events of one light curve that look like the ones already rejected in it: when at least
-    ``min_events`` of its fitted events were rejected as periodic or by their morphology and
-    they are at least ``min_fraction`` of them, the remaining events whose depth and duration
-    lie within ``tolerance`` times the range of the rejected ones are the same phenomenon (e.g.
-    the minima of a pulsator, judged one by one, fall on either side of the thresholds).
+    Events of one light curve that look like the ones already rejected in it (an informative
+    flag, not a veto): when at least ``min_events`` of its fitted events are ``rejected`` (e.g.
+    flagged as periodic) and they are at least ``min_fraction`` of them, the remaining events
+    whose depth and duration lie within ``tolerance`` times the range of the rejected ones are
+    probably the same phenomenon (e.g. the minima of a pulsator).
 
     Returns
     -------
     numpy.ndarray
         Boolean per event.
     """
-    statuses = np.asarray(statuses, dtype=object)
     depths, durations = np.asarray(depths, dtype=float), np.asarray(durations, dtype=float)
     fitted = np.isfinite(depths) & np.isfinite(durations) & (depths > 0)
-    rejected = fitted & np.isin(statuses, REJECTED_LIKE_STATUSES)
-    similar = np.zeros(len(statuses), dtype=bool)
+    rejected = fitted & np.asarray(rejected, dtype=bool)
+    similar = np.zeros(len(depths), dtype=bool)
     if np.sum(rejected) < min_events or np.sum(rejected) < min_fraction * np.sum(fitted):
         return similar
     depth_range = (np.min(depths[rejected]) / tolerance, np.max(depths[rejected]) * tolerance)
@@ -325,21 +299,22 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
         ``result`` holds ``status`` (one of :data:`STATUSES`), ``flags`` and the measured
         values: ``t0``, ``duration_h``, ``depth_ppt`` with errors, ``snr``, ``beta``,
         ``snr_red``, ``p_value``, ``fap``, ``fap_upper``, ``fap_gumbel``, ``expected_false``, ``n_trials``,
-        the morphology metrics, ``rp_earth``, the period fractions (``f_roche``,
+        the shape test (``shape_dbic``, ``shape_alternative``; :func:`fit.shape_test`), ``rp_earth``, the period fractions (``f_roche``,
         ``f_excluded``, ``f_repeat``, ``f_single``) and the summary of the allowed periods.
         ``null`` holds the null search arrays. ``f_grazing`` is the fraction of the allowed
-        periods with a grazing geometry. Flags: ``grid_edge``, ``bump_adjacent``, ``grazing``
+        periods with a grazing geometry. Flags: ``grid_edge``, ``grazing``
         (most allowed periods are grazing transits, so the radius is a lower limit),
         ``possible_repeat``, ``no_star``, ``no_null`` (no usable random window, so no
         significance), ``secondary_phase`` (at phase 0.5 of a known
         transit, a possible secondary eclipse; ``secondary_of`` names it, ``secondary_depth_ratio``
         compares the depths and ``secondary_chance`` is the probability of falling at phase 0.5
         by chance), ``deeper_than_primary`` (at phase 0.5 but deeper than the known transit, so
-        not its secondary eclipse), ``level_change`` (see :func:`fit.morphology_flags`), ``near_known_transit``
+        not its secondary eclipse), ``periodic`` and ``excluded_by_data`` (see :func:`period_constraints`),
+        ``near_known_transit``
         (within the global tolerance of a known transit with its own smaller tolerance, i.e. a
         published planet whose transit does not overlap the event; ``near_known_of``) and the auxiliary
-        series flags (``centroid_shift``, ``motion_event``, ``motion_explains_dip``,
-        ``background_event``, ``background_explains_dip``; see :mod:`vetting`).
+        series flags (``centroid_shift``, ``motion_event``, ``background_event``,
+        ``auxiliary_untested``; see :mod:`vetting`), informative only.
     """
     options = options or CharacterizationOptions()
     rng = np.random.default_rng(seed)
@@ -438,10 +413,8 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
                    'duration_err_h': fit['duration_err'] * 24, 'depth_ppt': fit['depth'] * 1e3,
                    'depth_err_ppt': fit['depth_err'] * 1e3, 'depth_bias': errors['depth_bias'],
                    'n_injections': errors['n_injections'], **significance_columns})
-    alternatives = stfit.alternative_models(time, flux, fit, exposure_days, cadence_days, beta=beta)
-    result.update(alternatives)
-    morphology = stfit.morphology_flags(alternatives)
-    flags = (['grid_edge'] if fit['grid_edge'] else []) + morphology
+    result.update(stfit.shape_test(time, flux, fit, exposure_days, beta=beta))
+    flags = ['grid_edge'] if fit['grid_edge'] else []
     if significance['n_null'] == 0:
         flags.append('no_null')
     if beta_source != 'nulls':
@@ -468,8 +441,6 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     flags += period_flags
     if period_status is not None:
         result['status'] = period_status
-    if result['status'] == 'candidate' and options.reject_morphology and morphology:
-        result['status'] = 'morphology'
     if result['status'] == 'candidate' and (
             (options.min_snr_red is not None and result['snr_red'] < options.min_snr_red)
             or (options.max_expected_false is not None and result['expected_false'] > options.max_expected_false)):

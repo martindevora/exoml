@@ -808,175 +808,75 @@ def period_summary(periods):
     return {'period': p50, 'period_p2.5': p2, 'period_p16': p16, 'period_p84': p84, 'period_p97.5': p97}
 
 
-def alternative_models(time, flux, fit, exposure_days, cadence_days, degree=2, beta=1.0,
-                       bump_widths=(0.5, 1.0, 2.0), bump_gaps=(0.0, 0.5, 1.0)):
-    """
-    Compares the box transit with two non-transit explanations of a dip.
+SHAPE_SPAN_DURATIONS = 5.0
+SHAPE_STEP_DURATIONS = 2.0
+SHAPE_SINE_PERIODS = np.geomspace(2.0, 12.0, 25)  # in durations
+SHAPE_POLYNOMIAL_DEGREE = 8
 
-    * **Step**: baseline polynomial plus a single flux jump (either sign) at any time within
-      one duration of the event. A transit goes down and comes back; when a single jump
-      explains the window at least as well as the box (``step_ssr_ratio <= 1``), the dip is
-      a long decrease of the baseline.
-    * **Adjacent bump**: the box plus a brightening box of 0.5, 1 or 2 durations placed right
-      before or after the event (gaps of 0, 0.5 and 1 duration). A significant brightening
-      next to the dip, or a transit depth that drops when the brightening is modelled,
-      means the dip is the decrease that follows (or precedes) an increase.
+
+def shape_test(time, flux, fit, exposure_days, beta=1.0, degree=2, span_durations=SHAPE_SPAN_DURATIONS,
+               step_durations=SHAPE_STEP_DURATIONS, sine_periods=SHAPE_SINE_PERIODS,
+               polynomial_degree=SHAPE_POLYNOMIAL_DEGREE, min_points=20):
+    """
+    Model comparison of the dip shape (diagnostic D2 of the vetting calibration).
+
+    Within ``span_durations`` durations of the fitted ``t0``, the box transit (fitted mid-time
+    and duration) plus a polynomial baseline of ``degree`` is compared, by the Bayesian
+    information criterion, with three non-transit explanations of a dip, each with the same
+    baseline:
+
+    * **step**: a single flux jump (either sign) at any cadence within ``step_durations``
+      durations of the event;
+    * **sinusoid**: an oscillation with a period of 2-12 durations (``sine_periods``), the
+      stellar variability or a dip next to a rise of its size;
+    * **polynomial** of ``polynomial_degree``: a smooth variation of the baseline.
+
+    ``chi2 = SSR / (sigma * beta)^2`` with ``sigma`` the white noise of a point from the
+    point-to-point scatter. The transit counts its box amplitude, mid-time and duration (3
+    parameters), the step its amplitude and time (2), the sinusoid its two amplitudes and
+    period (3); the polynomial replaces the baseline.
 
     Returns
     -------
     dict
-        ``step_ssr_ratio`` (best step SSR over box SSR), ``bump_snr`` (significance of the
-        most significant brightening, errors inflated by ``beta``), ``bump_ratio`` (its
-        amplitude over the transit depth), ``bump_side`` (``'before'`` or ``'after'``) and
-        ``depth_ratio_with_bump`` (transit depth with the brightening over without it).
+        ``shape_dbic`` (BIC of the best alternative minus BIC of the transit: positive values
+        favour the transit), ``shape_alternative`` (``'step'``, ``'sinusoid'`` or
+        ``'polynomial'``) and ``shape_n`` (points used). NaN when the window has too few points.
     """
-    t0, duration, half_width = fit['t0'], fit['duration'], fit['half_width']
-    window = np.abs(time - t0) <= half_width
-    tw, fw = time[window], flux[window] / np.median(flux[window])
-    q, _ = np.linalg.qr(np.vander((tw - t0) / half_width, degree + 1))
-
-    def perpendicular(matrix):
-        return matrix - q @ (q.T @ matrix)
-
-    flux_perp = perpendicular(fw)
-    box_perp = perpendicular(box_fractions(tw, [t0], [duration], exposure_days)[:, 0])
-    box_norm = box_perp @ box_perp
-    box_coefficient = (box_perp @ flux_perp) / box_norm
-    ssr_box = flux_perp @ flux_perp - box_coefficient * (box_perp @ flux_perp)
-    depth = -box_coefficient
-    step_times = t0 + np.arange(-duration, duration + cadence_days / 2, cadence_days)
-    steps_perp = perpendicular((tw[:, None] > step_times[None, :]).astype(float))
-    steps_norm = np.sum(steps_perp ** 2, axis=0)
-    valid = steps_norm > 1e-12
-    steps_projection = steps_perp.T @ flux_perp
-    ssr_steps = flux_perp @ flux_perp - np.where(valid, steps_projection ** 2 / np.where(valid, steps_norm, 1), 0)
-    result = {'step_ssr_ratio': float(np.min(ssr_steps[valid]) / ssr_box) if np.any(valid) else np.nan,
-              'bump_snr': 0.0, 'bump_ratio': 0.0, 'bump_side': '', 'depth_ratio_with_bump': 1.0}
-    sigma = fit['sigma'] * beta
-    for width_factor in bump_widths:
-        width = width_factor * duration
-        for gap_factor in bump_gaps:
-            offset = duration / 2 + gap_factor * duration + width / 2
-            for side, center in (('before', t0 - offset), ('after', t0 + offset)):
-                if np.abs(center - t0) + width / 2 > half_width:
-                    continue
-                bump_perp = perpendicular(box_fractions(tw, [center], [width], exposure_days)[:, 0])
-                design = np.stack([box_perp, bump_perp], axis=1)
-                normal = design.T @ design
-                if np.linalg.cond(normal) > 1e10:
-                    continue
-                inverse = np.linalg.inv(normal)
-                coefficients = inverse @ (design.T @ flux_perp)
-                bump_amplitude = coefficients[1]
-                bump_snr = bump_amplitude / (sigma * np.sqrt(inverse[1, 1]))
-                if bump_snr > result['bump_snr']:
-                    result.update({'bump_snr': float(bump_snr),
-                                   'bump_ratio': float(bump_amplitude / depth) if depth > 0 else np.nan,
-                                   'bump_side': side,
-                                   'depth_ratio_with_bump': float(-coefficients[0] / depth) if depth > 0 else np.nan})
-    result.update(adjacent_level_change(tw, fw, t0, duration, depth, sigma))
-    result.update(window_variability(time, flux, t0, duration, depth, fit['sigma']))
-    return result
-
-
-def window_variability(time, flux, t0, duration, depth, sigma, span_durations=6.0, degree=2, min_bins=6):
-    """
-    Variability of the star around the event at the scale of its duration: the flux within
-    ``span_durations`` durations of the event and outside the transit (one duration at each
-    side of the center), with a polynomial of ``degree`` removed (slow trends) and binned to one
-    duration. A dip as deep as the oscillations of the star around it (e.g. a pulsator or a
-    fast rotator) cannot be told apart from them.
-
-    Returns
-    -------
-    dict
-        ``variability_ratio`` (5-95 percentile range of the binned flux over the depth) and
-        ``variability_excess`` (variance of the binned flux over the white-noise variance of a
-        bin: about 1 for white noise).
-    """
-    empty = {'variability_ratio': np.nan, 'variability_excess': np.nan}
+    empty = {'shape_dbic': np.nan, 'shape_alternative': '', 'shape_n': 0}
     time, flux = np.asarray(time, dtype=float), np.asarray(flux, dtype=float)
-    region = np.abs(time - t0) <= span_durations * duration
-    outside = region & (np.abs(time - t0) > duration)
-    if not depth > 0 or not sigma > 0 or np.sum(outside) < 3 * min_bins:
+    t0, duration = fit['t0'], fit['duration']
+    span = span_durations * duration
+    window = (np.abs(time - t0) <= span) & np.isfinite(flux)
+    n = int(np.sum(window))
+    if n < max(min_points, polynomial_degree + 5):
         return empty
-    to, fo = time[outside], flux[outside] / np.median(flux[outside])
-    fo = fo - np.polyval(np.polyfit((to - t0) / (span_durations * duration), fo, degree), (to - t0) / (span_durations * duration))
-    edges = np.arange(t0 - span_durations * duration, t0 + span_durations * duration + duration, duration)
-    index = np.digitize(to, edges)
-    bins = [(np.mean(fo[index == i]), np.sum(index == i)) for i in np.unique(index) if np.sum(index == i) >= 3]
-    if len(bins) < min_bins:
+    tw, fw = time[window], flux[window] / np.median(flux[window])
+    x = (tw - t0) / span
+    sigma = _robust_std(np.diff(fw)) / np.sqrt(2) * beta
+    if not sigma > 0:
         return empty
-    means = np.array([mean for mean, _ in bins])
-    counts = np.array([count for _, count in bins])
-    return {'variability_ratio': float((np.percentile(means, 95) - np.percentile(means, 5)) / depth),
-            'variability_excess': float(np.var(means) / np.mean(sigma ** 2 / counts))}
+    baseline = np.vander(x, degree + 1)
 
+    def ssr(design):
+        coefficients, *_ = np.linalg.lstsq(design, fw, rcond=None)
+        residuals = fw - design @ coefficients
+        return float(residuals @ residuals)
 
-def adjacent_level_change(time, flux, t0, duration, depth, sigma):
-    """
-    The largest change of the flux level right next to the event: the median flux within one
-    duration before the ingress and after the egress against the far baseline (between 2 and 6
-    durations from the event), and the jump between the two sides. A dip that follows or
-    precedes a rise, or sits on a step, of a size similar to its depth is not a transit; the
-    polynomial baseline of the fit absorbs part of such changes, so the levels are measured
-    on the normalized flux directly.
-
-    Returns
-    -------
-    dict
-        ``level_change_ratio`` (largest change over the depth), ``level_change_snr`` (its
-        significance with the white-noise ``sigma`` of a point, already inflated by beta) and
-        ``level_change_kind`` (``'before'``, ``'after'`` or ``'step'``).
-    """
-    empty = {'level_change_ratio': np.nan, 'level_change_snr': np.nan, 'level_change_kind': ''}
-    pre = flux[(time >= t0 - 1.5 * duration) & (time < t0 - 0.5 * duration)]
-    post = flux[(time > t0 + 0.5 * duration) & (time <= t0 + 1.5 * duration)]
-    far = flux[(np.abs(time - t0) > 2 * duration) & (np.abs(time - t0) < 6 * duration)]
-    if min(len(pre), len(post), len(far)) < 5 or not depth > 0 or not sigma > 0:
-        return empty
-    changes = {'before': (np.median(pre) - np.median(far), np.sqrt(1 / len(pre) + 1 / len(far))),
-               'after': (np.median(post) - np.median(far), np.sqrt(1 / len(post) + 1 / len(far))),
-               'step': (np.median(post) - np.median(pre), np.sqrt(1 / len(post) + 1 / len(pre)))}
-    kind, (change, scale) = max(changes.items(), key=lambda item: abs(item[1][0]))
-    # medians are 1.25 times noisier than means for Gaussian noise
-    return {'level_change_ratio': float(abs(change) / depth), 'level_change_snr': float(abs(change) / (1.25 * sigma * scale)),
-            'level_change_kind': kind}
-
-
-def morphology_flags(alternatives, bump_snr_threshold=5.0, level_change_ratio=1.0, level_change_snr=3.0,
-                     variability_ratio=0.75, variability_excess=10.0):
-    """
-    ``bump_adjacent`` when the brightening next to the event found by
-    :func:`alternative_models` is more significant than ``bump_snr_threshold``, or at least as
-    large as the dip (``level_change_ratio``) with a significance above ``level_change_snr``, and
-    ``level_change`` when the flux level right next to the event changes by at least
-    ``level_change_ratio`` times the depth with a significance above ``level_change_snr``
-    (:func:`adjacent_level_change`): a dip next to a rise, a fall or on a step of its own size.
-    ``variability`` when the star oscillates around the event with a range at least
-    ``variability_ratio`` times the depth and the oscillation is real (binned variance at
-    least ``variability_excess`` times the white-noise one; :func:`window_variability`). On the
-    38 visually accepted events of the previous search the variability excess is at most 7 and
-    the rule flags one (already rejected), while the minima of a 5 h pulsator reach 16-78 times
-    with a range of 0.8-1.2 depths.
-    On the 39 events of the published search accepted visually and fitted here, the
-    level-change rule flags only one, already flagged as ``bump_adjacent``.
-
-    Validated against the visual decisions of the published search (51 accepted and 747
-    rejected events with vetting sheets): ``bump_snr > 5`` flags 1 of 47 fitted accepted
-    events (2%) and 21% of the rejected ones, while the step model and the bump amplitude
-    and depth ratios did not separate the two groups (``step_ssr_ratio <= 1`` flagged 15%
-    and 17%), so they are only reported.
-    """
-    # a narrow brightening: very significant, or at least as large as the dip (same size rule as
-    # the level changes)
-    bump = alternatives['bump_snr'] > bump_snr_threshold or (
-        alternatives.get('bump_ratio', np.nan) >= level_change_ratio and alternatives['bump_snr'] > level_change_snr)
-    flags = ['bump_adjacent'] if bump else []
-    if alternatives.get('level_change_ratio', np.nan) >= level_change_ratio and \
-            alternatives.get('level_change_snr', np.nan) > level_change_snr:
-        flags.append('level_change')
-    if alternatives.get('variability_ratio', np.nan) >= variability_ratio and \
-            alternatives.get('variability_excess', np.nan) >= variability_excess:
-        flags.append('variability')
-    return flags
+    def bic(value, n_parameters):
+        return value / sigma ** 2 + n_parameters * np.log(n)
+    box = box_fractions(tw, [t0], [duration], exposure_days)[:, [0]]
+    transit = bic(ssr(np.hstack([baseline, box])), degree + 1 + 3)
+    alternatives = {}
+    step_times = tw[np.abs(tw - t0) <= step_durations * duration]
+    if len(step_times) > 0:
+        alternatives['step'] = bic(min(ssr(np.hstack([baseline, (tw > step)[:, None].astype(float)]))
+                                       for step in step_times), degree + 1 + 2)
+    sine_ssr = []
+    for period in sine_periods * duration:
+        phase = 2 * np.pi * (tw - t0) / period
+        sine_ssr.append(ssr(np.hstack([baseline, np.sin(phase)[:, None], np.cos(phase)[:, None]])))
+    alternatives['sinusoid'] = bic(min(sine_ssr), degree + 1 + 3)
+    alternatives['polynomial'] = bic(ssr(np.vander(x, polynomial_degree + 1)), polynomial_degree + 1)
+    best = min(alternatives, key=alternatives.get)
+    return {'shape_dbic': float(alternatives[best] - transit), 'shape_alternative': best, 'shape_n': n}

@@ -212,11 +212,10 @@ def _background_case(slow_trend, seed=5):
     return time, flux, fit, {'background_flux': (time, background)}, cadence
 
 
-def test_background_explains_the_dip_despite_a_slow_background_trend():
+def test_background_fraction_measures_the_dip_made_by_the_background():
     time, flux, fit, auxiliary, cadence = _background_case(slow_trend=1e-3)
     columns, flags = vet_auxiliary(time, flux, fit, auxiliary, cadence, cadence, 0.25, rng=0)
-    assert 'background_explains_dip' in flags
-    assert columns['background_depth_fraction'] < 0.5
+    assert 'background_event' in flags and abs(columns['background_fraction'] - 1) < 0.3
 
 
 def test_auxiliary_series_without_null_windows_are_flagged_untested():
@@ -227,21 +226,6 @@ def test_auxiliary_series_without_null_windows_are_flagged_untested():
                                    cadence, cadence, 0.25, rng=0)
     assert 'auxiliary_untested' in flags
     assert columns['background_flux_compact']
-
-
-def test_a_significant_background_rise_as_deep_as_the_dip_explains_it_even_with_a_box_shape():
-    rng = np.random.default_rng(7)
-    cadence = 600 / 86400
-    time = np.arange(0, 12, cadence)
-    fit = {'t0': 6.0, 'duration': 0.25, 'depth': 2e-3, 'half_width': 0.75}
-    # box-shaped: collinear with the transit box, so the regression keeps the depth
-    bump = np.where(np.abs(time - fit['t0']) < fit['duration'] / 2, fit['depth'], 0.0)
-    flux = 1 - bump + rng.normal(0, 3e-4, len(time))
-    background = bump + rng.normal(0, 1e-4, len(time))
-    columns, flags = vet_auxiliary(time, flux, fit, {'background_flux': (time, background)}, cadence, cadence,
-                                   0.25, rng=0)
-    assert 'background_event' in flags and 'background_explains_dip' in flags
-    assert columns['background_fraction'] > 0.5
 
 
 def test_auxiliary_cadences_without_flux_are_ignored():

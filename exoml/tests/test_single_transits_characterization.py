@@ -52,17 +52,17 @@ def test_characterize_event_rejects_known_transits_and_flags_missing_stars():
     assert result['status'] == 'candidate' and 'no_star' in result['flags']
 
 
-def test_characterize_event_rejects_dips_after_brightenings():
+def test_characterize_event_measures_the_shape_of_dips_after_brightenings():
     time, flux = _light_curve(seed=4)
     duration = 2 / 24
+    transit = characterize_event(time, flux - 4e-3 * box_fractions(time, [1510.0], [duration], CADENCE)[:, 0],
+                                 1510.0, 20, CADENCE_S, options=FAST, seed=5).result
     flux += 8e-3 * box_fractions(time, [1510.0 - 1.5 * duration], [2 * duration], CADENCE)[:, 0]
     flux -= 2e-3 * box_fractions(time, [1510.0], [duration], CADENCE)[:, 0]
     result = characterize_event(time, flux, 1510.0, 20, CADENCE_S, options=FAST, seed=5).result
-    assert result['status'] == 'morphology' and 'bump_adjacent' in result['flags']
-    kept = characterize_event(time, flux, 1510.0, 20, CADENCE_S, seed=5,
-                              options=CharacterizationOptions(null_positions=60, injections=30,
-                                                              reject_morphology=False)).result
-    assert kept['status'] == 'candidate'
+    # the shape is a statistic for the calibrated vetoes: the status keeps the a priori rules only
+    assert result['status'] == 'candidate' and transit['status'] == 'candidate'
+    assert result['shape_dbic'] < transit['shape_dbic'] and transit['shape_dbic'] > 10
 
 
 def test_null_windows_ignore_the_holes_of_masked_known_transits():
@@ -106,9 +106,8 @@ def test_auxiliary_series_flag_a_centroid_shift_during_the_event():
     assert abs(with_auxiliary['centroids_y_sigma']) < 3 and with_auxiliary['background_flux_sigma'] > 5
     assert abs(with_auxiliary['background_fraction'] - 1) < 0.3
     assert 'centroid_shift' in with_auxiliary['flags'] and 'background_event' in with_auxiliary['flags']
-    # a significant background rise as large as the dip explains it, even when the regression cannot
-    # separate the two boxes
-    assert with_auxiliary['background_flux_p'] < 0.01 and 'background_explains_dip' in with_auxiliary['flags']
+    assert with_auxiliary['background_flux_p'] < 0.01
+    assert with_auxiliary['centroid_p'] == min(with_auxiliary['centroids_x_p'], with_auxiliary['centroids_y_p'])
     # a background drop (the target dimming in the background pixels) is not flagged
     falling = {**auxiliary, 'background_flux': (time, 0.05 + rng.normal(0, 1e-3, len(time)) - 5e-3 * box)}
     assert 'background_event' not in characterize_event(*arguments, auxiliary=falling, **options).result['flags']
@@ -141,7 +140,7 @@ def test_centroid_changes_explained_by_the_pointing_are_not_centroid_shifts():
     assert result['centroids_y_sigma'] > 5 and abs(result['centroids_y_shift'] - 0.01) < 0.003
     assert 'motion_event' in result['flags'] and 'centroid_shift' in result['flags']
     # the transit is in the flux whatever the pointing does
-    assert 'motion_explains_dip' not in result['flags'] and result['motion_depth_fraction'] > 0.8
+    assert result['motion_depth_fraction'] > 0.8
     without_motion = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,
                                         star=StarParameters(1.0, 1.0, 0.05, 0.05), options=FAST, seed=1,
                                         auxiliary={'centroids_x': (time, centroids_x)}).result
@@ -163,8 +162,7 @@ def test_a_dip_made_by_the_pointing_is_flagged():
     result = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,
                                 star=StarParameters(1.0, 1.0, 0.05, 0.05), options=FAST, seed=1,
                                 auxiliary={'motion_x': (time, motion_x), 'motion_y': (time, motion_y)}).result
-    assert 'motion_event' in result['flags'] and 'motion_explains_dip' in result['flags']
-    assert result['motion_depth_fraction'] < 0.5
+    assert 'motion_event' in result['flags'] and result['motion_depth_fraction'] < 0.5
 
 
 def test_auxiliary_series_from_lc_data_and_figure(tmp_path):
@@ -195,8 +193,7 @@ def test_a_dip_made_by_subtracting_too_much_background_is_flagged():
     result = characterize_event(time, flux, t0, int(np.sum(scores >= 0.5)), CADENCE_S, scores=scores,
                                 star=StarParameters(1.0, 1.0, 0.05, 0.05), options=FAST, seed=1,
                                 auxiliary={'background_flux': (time, background)}).result
-    assert 'background_explains_dip' in result['flags'] and result['background_depth_fraction'] < 0.5
-    assert abs(result['background_fraction'] - 1) < 0.3
+    assert 'background_event' in result['flags'] and abs(result['background_fraction'] - 1) < 0.3
 
 
 def test_a_dip_against_a_gap_is_an_incomplete_transit():
@@ -242,14 +239,22 @@ def test_periods_only_reproduces_the_full_characterization():
 
 
 def test_single_transit_candidate_rule():
-    from exoml.santo.single_transits import is_single_transit_candidate
-    good = {'status': 'candidate', 'expected_false': 0.05, 'flags': 'grazing;centroid_shift'}
-    assert is_single_transit_candidate(good)
-    assert not is_single_transit_candidate({**good, 'expected_false': 0.2})
-    assert not is_single_transit_candidate({**good, 'expected_false': np.nan})
-    assert not is_single_transit_candidate({**good, 'flags': 'background_explains_dip'})
+    import pytest
+    from exoml.santo.single_transits import VettingThresholds, failed_diagnostics, is_single_transit_candidate
+    good = {'status': 'candidate', 'snr_red': 9.0, 'shape_dbic': 30.0, 'centroid_p': 0.2, 'background_fraction': 0.1,
+            'motion_depth_fraction': 0.95, 'f_single': 0.6, 'flags': 'grazing;centroid_shift'}
+    thresholds = VettingThresholds(min_snr_red=7.0, min_shape_dbic=10.0, min_centroid_p=1e-3,
+                                   max_background_fraction=0.5, min_motion_depth_fraction=0.5, min_f_single=0.01)
+    # without thresholds only the a priori status counts; the flags are warnings
+    assert is_single_transit_candidate(good) and is_single_transit_candidate(good, thresholds)
     assert not is_single_transit_candidate({**good, 'status': 'roche'})
-    assert is_single_transit_candidate({**good, 'flags': np.nan})
+    assert failed_diagnostics({**good, 'snr_red': 6.0, 'background_fraction': 0.9}, thresholds) == \
+        ['snr_red', 'background_fraction']
+    # a statistic that could not be measured passes its diagnostic
+    assert is_single_transit_candidate({**good, 'centroid_p': np.nan}, thresholds)
+    assert VettingThresholds.from_dict({'min_snr_red': 7.0}).min_snr_red == 7.0
+    with pytest.raises(ValueError):
+        VettingThresholds.from_dict({'snr': 7.0})
 
 
 def test_an_event_at_phase_half_deeper_than_the_known_transit_is_not_its_secondary():
@@ -269,9 +274,9 @@ def test_an_event_at_phase_half_deeper_than_the_known_transit_is_not_its_seconda
 
 def test_events_like_the_rejected_ones_of_their_light_curve():
     from exoml.santo.single_transits import similar_to_rejected_events
-    statuses = ['periodic'] * 5 + ['morphology', 'candidate', 'candidate', 'known_transit']
+    rejected = [True] * 6 + [False] * 3
     depths = [50, 55, 60, 52, 58, 61, 57, 3, np.nan]
     durations = [1.8, 2.0, 1.9, 1.7, 2.1, 2.0, 2.2, 3.0, np.nan]
-    assert list(similar_to_rejected_events(statuses, depths, durations)) == [False] * 6 + [True, False, False]
+    assert list(similar_to_rejected_events(rejected, depths, durations)) == [False] * 6 + [True, False, False]
     # too few rejected events: nothing is marked
-    assert not np.any(similar_to_rejected_events(statuses[3:], depths[3:], durations[3:]))
+    assert not np.any(similar_to_rejected_events(rejected[3:], depths[3:], durations[3:]))

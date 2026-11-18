@@ -16,14 +16,14 @@ Stage ``fit`` characterizes the kept events (optionally only those accepted in t
 inspection, ``--visual-file``) with ``exoml.santo.single_transits.characterize_event``: box fit with
 polynomial baseline, empirical false-alarm probability and red-noise factor, planet radius
 and the period posterior allowed by the duration, the Roche limit and the other epochs
-observed. ``candidates.csv`` lists every event with its ``status``: ``candidate``,
-``known_transit`` (the TOI catalog used now has a transit there), ``roche``, ``excluded_by_data``,
-``periodic``, ``morphology`` (a significant brightening next to the dip, i.e. the dip is
-the decrease after an increase; disabled with ``--keep-morphology``), ``low_significance``
-(only with the optional significance cuts), ``fit_failed``, ``like_rejected`` (like the events
-rejected as periodic or by morphology in the same light curve), ``incomplete_transit`` (the fitted
-transit and half a duration at each side are not fully covered by data), ``duplicate`` (fitted to the same
-transit as another event of the light curve, ``duplicate_of``) or ``error``.
+observed, the shape test and the auxiliary-series statistics. ``candidates.csv`` lists every
+event with its ``status``, which only holds the a priori rules: ``candidate``, ``known_transit``
+(the TOI catalog used now has a transit there), ``roche``, ``low_significance`` (only with the
+optional significance cuts), ``fit_failed``, ``incomplete_transit`` (the fitted transit and its
+margins are not fully covered by data), ``duplicate`` (fitted to the same transit as another
+event of the light curve, ``duplicate_of``) or ``error``. The calibrated vetoes are applied
+afterwards on the measured statistics (``exoml.santo.single_transits.decision``). The flag
+``like_rejected`` marks candidates like the events flagged ``periodic`` in the same light curve.
 
 This launcher only handles what is specific to the TOI search (catalog, files, downloads
 and WATSON); the search itself is the reusable ``exoml.santo.single_transits`` package,
@@ -292,7 +292,7 @@ def characterization_options(args):
                                    known_transit_tolerance_days=args.toi_tolerance_days,
                                    null_positions=args.null_positions, injections=args.injections,
                                    period_samples=args.period_samples, b_max=args.b_max,
-                                   reject_morphology=args.reject_morphology, min_snr_red=args.min_snr_red,
+                                   min_snr_red=args.min_snr_red,
                                    max_expected_false=args.max_expected_false,
                                    significance_only=args.significance_only,
                                    auxiliary_only=args.auxiliary_only, periods_only=args.periods_only,
@@ -350,9 +350,9 @@ def fit_one_event(args, row, tois_df, other_t0s, period_inputs=None):
 PERIOD_COLUMNS = ['star_radius', 'star_radius_err', 'star_mass', 'star_mass_err', 'rp_earth', 'rp_err_earth',
                   'period_roche', 'f_roche', 'f_excluded', 'f_repeat', 'f_single', 'f_grazing', 'period', 'period_p2.5',
                   'period_p16', 'period_p84', 'period_p97.5']
-# statuses decided by the period constraints, recomputed with --periods-only
-PERIOD_STATUSES = ['roche', 'excluded_by_data', 'periodic']
-PERIOD_FLAGS = ['possible_repeat', 'grazing', 'no_star', 'no_periods']
+# status and flags decided by the period constraints, recomputed with --periods-only
+PERIOD_STATUSES = ['roche']
+PERIOD_FLAGS = ['possible_repeat', 'grazing', 'no_star', 'no_periods', 'periodic', 'excluded_by_data']
 SIGNIFICANCE_COLUMNS = ['snr', 'beta', 'snr_red', 'p_value', 'fap', 'fap_upper', 'fap_gumbel', 'gev_shape',
                         'gev_loc', 'gev_scale', 'gev_beyond_endpoint', 'gumbel_rejected', 'expected_false', 'expected_false_empirical', 'n_trials', 'n_null']
 
@@ -414,13 +414,10 @@ def update_stage(args, selection_df, stats_df, tois_df):
                      if flag not in PERIOD_FLAGS]
             flags += [flag for flag in result.get('period_flags', '').split(';') if flag]
             candidates_df.at[index, 'flags'] = ';'.join(flags)
-            # the period status first, then the morphology rejection, as in characterize_event
             if result.get('status') == 'incomplete_transit':
                 candidates_df.at[index, 'status'] = 'incomplete_transit'
             elif result.get('period_status'):
                 candidates_df.at[index, 'status'] = result['period_status']
-            elif args.reject_morphology and 'bump_adjacent' in flags:
-                candidates_df.at[index, 'status'] = 'morphology'
             else:
                 candidates_df.at[index, 'status'] = 'candidate'
         if args.auxiliary_only:
@@ -476,22 +473,30 @@ def _fit_task(task):
                 'status': 'error', 'flags': repr(e)}
 
 
+def has_flag(flags, flag):
+    return isinstance(flags, str) and flag in flags.split(';')
+
+
 def mark_like_rejected(candidates_df):
     """
-    Candidates of a light curve whose depth and duration match the events already rejected in
-    it as periodic or by morphology get ``status = 'like_rejected'``
-    (``similar_to_rejected_events``).
+    Candidates of a light curve whose depth and duration match the events of it flagged
+    ``periodic`` get the informative flag ``like_rejected`` (``similar_to_rejected_events``).
     """
     if len(candidates_df) == 0 or 'depth_ppt' not in candidates_df:
         return candidates_df
     candidates_df = candidates_df.copy()
+    candidates_df['flags'] = candidates_df['flags'].astype(object)
+    marked = 0
     for _, target_df in candidates_df.groupby('target_file'):
-        similar = similar_to_rejected_events(target_df['status'], target_df['depth_ppt'], target_df['duration_h'])
-        indexes = target_df.index[similar & (target_df['status'] == 'candidate').to_numpy()]
-        candidates_df.loc[indexes, 'status'] = 'like_rejected'
-    marked = int(np.sum(candidates_df['status'] == 'like_rejected'))
+        periodic = [has_flag(flags, 'periodic') for flags in target_df['flags']]
+        similar = similar_to_rejected_events(periodic, target_df['depth_ppt'], target_df['duration_h'])
+        for index in target_df.index[similar & (target_df['status'] == 'candidate').to_numpy()]:
+            flags = candidates_df.at[index, 'flags']
+            candidates_df.at[index, 'flags'] = ';'.join(([flags] if isinstance(flags, str) and flags else [])
+                                                        + ['like_rejected'])
+            marked += 1
     if marked > 0:
-        logging.info(f"{marked} candidates like the events rejected in their light curves marked as like_rejected")
+        logging.info(f"{marked} candidates like the events flagged periodic in their light curves flagged like_rejected")
     return candidates_df
 
 
@@ -545,11 +550,6 @@ def fit_stage(args):
     candidates_df.to_csv(candidates_file, index=False)
     if len(candidates_df) > 0:
         logging.info(f"Fit stage finished: {candidates_df['status'].value_counts().to_dict()}")
-        if 'snr_red' in candidates_df:
-            significant = candidates_df.loc[(candidates_df['status'] == 'candidate') & (candidates_df['snr_red'] >= 7.1)
-                                            & (candidates_df['expected_false'] < 0.1)]
-            logging.info(f"Candidates with S/N_red >= 7.1 and expected false alarms < 0.1 (not applied): "
-                         f"{len(significant)}")
 
 
 def main():
@@ -586,9 +586,6 @@ def main():
                         help="Fit stage: maximum impact parameter of the period sampling (default 1 + k, grazing "
                              "transits included).")
     parser.add_argument('--min-snr-red', type=float, help="Fit stage: optional cut on S/N / beta.")
-    parser.add_argument('--keep-morphology', dest='reject_morphology', action='store_false',
-                        help="Fit stage: keep as candidates the events flagged bump_adjacent (rejected by default "
-                             "with status 'morphology').")
     parser.add_argument('--max-expected-false', type=float,
                         help="Fit stage: optional cut on the expected false alarms in the light curve.")
     parser.add_argument('--plot', action='store_true', help="Plot light curve, scores and spectrum per target.")
@@ -596,9 +593,9 @@ def main():
     parser.add_argument('--resume', action='store_true',
                         help="Fit stage: keep the events already in candidates.csv and retry the errors.")
     parser.add_argument('--periods-only', action='store_true',
-                        help="Fit stage: only recompute the radius, the periods and the statuses they decide (roche, "
-                             "excluded_by_data, periodic) of the events of candidates.csv with status in --statuses, "
-                             "with their duration error and beta.")
+                        help="Fit stage: only recompute the radius, the periods, the roche status and the period "
+                             "flags (periodic, excluded_by_data, ...) of the events of candidates.csv with status in "
+                             "--statuses, with their duration error and beta.")
     parser.add_argument('--auxiliary-only', action='store_true',
                         help="Fit stage: only recompute the centroid, pointing and background checks (and their "
                              "flags) of the events of candidates.csv with status in --statuses.")

@@ -4,7 +4,8 @@ centroid, the pointing and the background (SPOC ``MOM_CENTR``, ``POS_CORR`` and 
 the ``centroids_x``, ``centroids_y``, ``motion_x``, ``motion_y`` and ``background_flux``
 columns of the lcbuilder ``lc_data.csv`` written by SHERLOCK and by the TOI search vet stage).
 
-Two questions per event, both calibrated with random windows of the same light curve:
+Three statistics per event (diagnostics D3-D5 of the vetting calibration, whose thresholds
+are fixed by the calibration and applied by :mod:`decision`), plus informative flags:
 
 1. Does a series change during the event? The event box (fitted ``t0`` and duration) is
    fitted with a polynomial baseline to the series (:func:`fit.auxiliary_signal`) and its
@@ -12,17 +13,22 @@ Two questions per event, both calibrated with random windows of the same light c
    The null amplitudes have heavier tails than a Gaussian (1.5-6 % beyond 3 robust sigma in
    the TOI search), so ``<name>_sigma`` is only descriptive. The centroids are fitted with
    the pointing as linear regressors (they follow it, r up to 1.00), so ``centroid_shift`` is
-   a centroid change that the pointing does not explain. Flags: ``centroid_shift``,
-   ``motion_event``, ``background_event`` (a rise only).
-2. Do the pointing or the background make the dip? The flux is fitted again with them as
-   linear regressors: when the dip loses half its depth, ``motion_explains_dip`` or ``background_explains_dip`` (the latter only
-   for a background rise, the sign of subtracting too much background; a drop is the dimming
-   of the target itself leaking into the background pixels).
+   a centroid change that the pointing does not explain; ``centroid_p`` is the smaller p of
+   the two axes (D3). Informative flags at ``p < 0.01`` per flag: ``centroid_shift``,
+   ``motion_event``, ``background_event`` (a rise only), and ``auxiliary_untested`` when a
+   series cannot be tested.
+2. Does the background make the dip? The SPOC background is summed over the aperture, so its
+   rise over the median flux is the dip that an over-subtracted background makes:
+   ``background_fraction`` is that rise over the depth (D4). A regression of the flux on the
+   background cannot replace it: a background rise with the shape of the box is collinear
+   with the transit box.
+3. Does the pointing make the dip? The flux is fitted again with the pointing as linear
+   regressors: ``motion_depth_fraction`` is the fraction of the depth that remains (D5).
 
 A centroid shift is expected for a real transit too when other stars contribute flux to the
 aperture: it marks events whose pixels must be checked, not false positives. With
 ``motion_event`` too, the centroid decorrelation is unreliable (the centroid does not follow
-a large pointing excursion linearly). These are flags: nothing here changes a status.
+a large pointing excursion linearly). Nothing here changes a status.
 """
 import numpy as np
 
@@ -37,15 +43,12 @@ AUXILIARY_SIGNS = {'background_flux': 'greater'}
 # series fitted with others as linear regressors
 AUXILIARY_REGRESSORS = {'centroids_x': ('motion_x', 'motion_y'), 'centroids_y': ('motion_x', 'motion_y')}
 # series fitted as linear regressors of the flux, to test whether the dip survives them
-FLUX_REGRESSORS = {'motion': ('motion_x', 'motion_y'), 'background': ('background_flux',)}
-AUXILIARY_FLAG_NAMES = sorted(set(AUXILIARY_FLAGS.values()) | {f"{key}_explains_dip" for key in FLUX_REGRESSORS}
-                              | {'auxiliary_untested'})
-# background rise over the depth that explains the dip when the background event is significant
-BACKGROUND_EXPLAINS_FRACTION = 0.5
+FLUX_REGRESSORS = {'motion': ('motion_x', 'motion_y')}
+AUXILIARY_FLAG_NAMES = sorted(set(AUXILIARY_FLAGS.values()) | {'auxiliary_untested'})
 # compact windows for the auxiliary series of long events, whose null windows do not fit
 COMPACT_HALF_WIDTH_DURATIONS = 2.0
 AUXILIARY_COLUMNS = [f"{name}_{suffix}" for name in AUXILIARY_SERIES for suffix in ('shift', 'sigma', 'p', 'compact')] + \
-    [f"{name}_decorrelated" for name in AUXILIARY_REGRESSORS] + ['background_fraction', 'depth_box_p'] + \
+    [f"{name}_decorrelated" for name in AUXILIARY_REGRESSORS] + ['centroid_p', 'background_fraction', 'depth_box_p'] + \
     [f"{column}" for key in FLUX_REGRESSORS
      for column in (f"depth_without_{key}_ppt", f"depth_without_{key}_p", f"{key}_depth_fraction")]
 
@@ -201,15 +204,6 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
         fraction = decorrelated['shift'] / plain['shift']
         columns.update({f"depth_without_{key}_ppt": -decorrelated['shift'] * 1e3,
                         f"depth_without_{key}_p": decorrelated['p_value'], f"{key}_depth_fraction": fraction})
-        explained = not fraction >= 0.5
-        if key == 'background':
-            # only a background rise can make a dip
-            explained = explained and columns.get('background_flux_shift', np.nan) > 0
-        if explained:
-            flags.append(f"{key}_explains_dip")
-    # a background rise of at least half the depth at the same time as the dip explains it even when
-    # the regression cannot separate them (a rise that follows the box shape is collinear with it)
-    if ('background_event' in flags and columns.get('background_fraction', np.nan) >= BACKGROUND_EXPLAINS_FRACTION
-            and 'background_explains_dip' not in flags):
-        flags.append('background_explains_dip')
+    centroid_p = [columns.get(f"{name}_p", np.nan) for name in ('centroids_x', 'centroids_y')]
+    columns['centroid_p'] = float(np.nanmin(centroid_p)) if np.any(np.isfinite(centroid_p)) else np.nan
     return columns, flags

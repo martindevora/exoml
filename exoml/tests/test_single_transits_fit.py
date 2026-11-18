@@ -2,7 +2,7 @@ import numpy as np
 
 from exoml.santo.single_transits.fit import box_fractions, classify_periods, epoch_grid_fits, injection_recovery, \
     false_alarm_statistics, fit_event, null_distribution, roche_period, sample_periods, G, M_SUN, R_SUN, \
-    alternative_models, morphology_flags
+    shape_test
 
 CADENCE = 120 / 86400
 
@@ -102,22 +102,6 @@ def test_duration_errors_are_at_least_half_a_grid_step():
     assert errors['duration_err'] >= 0.99 * half_step * fit['duration']
 
 
-def test_alternative_models_tell_transits_from_steps_and_bump_dips():
-    duration = 2 / 24
-    time, flux = _light_curve(4e-3, [10.0], duration, sigma=1e-3, seed=7)
-    fit = fit_event(time, flux, 10.0, duration, CADENCE, CADENCE)
-    assert morphology_flags(alternative_models(time, flux, fit, CADENCE, CADENCE)) == []
-    stepped = _light_curve(0, [], duration, sigma=1e-3, seed=8)[1]
-    stepped[time > 10.0 - duration / 2] -= 4e-3
-    step_fit = fit_event(time, stepped, 10.0, duration, CADENCE, CADENCE)
-    assert alternative_models(time, stepped, step_fit, CADENCE, CADENCE)['step_ssr_ratio'] <= 1
-    bumped = _light_curve(0, [], duration, sigma=1e-3, seed=9)[1]
-    bumped += 4e-3 * box_fractions(time, [10.0 - 1.5 * duration], [2 * duration], CADENCE)[:, 0]
-    bumped -= 2e-3 * box_fractions(time, [10.0], [duration], CADENCE)[:, 0]
-    bump_fit = fit_event(time, bumped, 10.0, duration, CADENCE, CADENCE)
-    assert 'bump_adjacent' in morphology_flags(alternative_models(time, bumped, bump_fit, CADENCE, CADENCE))
-
-
 def test_null_false_alarm_extrapolates_below_the_empirical_floor():
     from exoml.santo.single_transits.fit import null_false_alarm
     rng = np.random.default_rng(0)
@@ -205,20 +189,6 @@ def test_a_depth_beyond_the_companion_limit_keeps_its_central_geometries():
     assert len(periods) > 1000 and np.median(periods) > 1
 
 
-def test_a_dip_next_to_a_rise_of_its_size_is_a_level_change():
-    from exoml.santo.single_transits.fit import adjacent_level_change
-    duration = 2 / 24
-    time, flux = _light_curve(4e-3, [10.0], duration, sigma=1e-3, seed=12)
-    fit = fit_event(time, flux, 10.0, duration, CADENCE, CADENCE)
-    clean = alternative_models(time, flux, fit, CADENCE, CADENCE)
-    assert clean['level_change_ratio'] < 0.5 and 'level_change' not in morphology_flags(clean)
-    # a brightening of the same size and about one duration wide right before the dip
-    ramp = flux + 5e-3 * np.exp(-0.5 * ((time - (10.0 - 1.2 * duration)) / duration) ** 2)
-    ramp_fit = fit_event(time, ramp, 10.0, duration, CADENCE, CADENCE)
-    alternatives = alternative_models(time, ramp, ramp_fit, CADENCE, CADENCE)
-    assert alternatives['level_change_kind'] == 'before' and 'level_change' in morphology_flags(alternatives)
-
-
 def test_transits_need_a_duration_of_margin_to_the_segment_edges():
     from exoml.santo.single_transits.fit import transit_is_complete
     time = np.arange(0, 3, CADENCE)
@@ -233,19 +203,6 @@ def test_transits_need_a_duration_of_margin_to_the_segment_edges():
     assert transit_is_complete(segmented, 1.7, duration, max_gap)
 
 
-def test_a_dip_among_oscillations_of_its_size_is_variability():
-    duration = 2 / 24
-    time, flux = _light_curve(0, [], duration, sigma=1e-3, seed=13)
-    # a 5 h oscillation of 20 ppt peak to peak: its minimum looks like a 20 ppt dip
-    pulsating = flux + 1e-2 * np.sin(2 * np.pi * (time - 10.0) / (5 / 24) + np.pi / 2)
-    fit = fit_event(time, pulsating, 10.0 + 2.5 / 24, duration, CADENCE, CADENCE)
-    alternatives = alternative_models(time, pulsating, fit, CADENCE, CADENCE)
-    assert alternatives['variability_excess'] > 10 and 'variability' in morphology_flags(alternatives)
-    clean_time, clean = _light_curve(4e-3, [10.0], duration, sigma=1e-3, seed=12)
-    clean_fit = fit_event(clean_time, clean, 10.0, duration, CADENCE, CADENCE)
-    assert 'variability' not in morphology_flags(alternative_models(clean_time, clean, clean_fit, CADENCE, CADENCE))
-
-
 def test_compact_beta_measures_red_noise_of_long_events():
     from exoml.santo.single_transits.fit import compact_beta
     rng = np.random.default_rng(3)
@@ -256,3 +213,34 @@ def test_compact_beta_measures_red_noise_of_long_events():
         fit = fit_event(time, flux - 3e-3 * box_fractions(time, [10.0], [6 / 24], CADENCE)[:, 0], 10.0, 6 / 24,
                         CADENCE, CADENCE)
         assert low <= compact_beta(time, flux, fit, CADENCE, CADENCE, 1200 / 86400) <= high
+
+
+def test_shape_test_prefers_the_transit_for_a_transit():
+    duration = 2 / 24
+    time, flux = _light_curve(4e-3, [10.0], duration, sigma=1e-3, seed=7)
+    fit = fit_event(time, flux, 10.0, duration, CADENCE, CADENCE)
+    assert shape_test(time, flux, fit, CADENCE)['shape_dbic'] > 10
+
+
+def test_shape_test_prefers_the_alternatives_for_steps_oscillations_and_dips_after_rises():
+    duration = 2 / 24
+    time, noise = _light_curve(0, [], duration, sigma=1e-3, seed=8)
+    stepped = noise.copy()
+    stepped[time > 10.0 - duration / 2] -= 4e-3
+    result = shape_test(time, stepped, fit_event(time, stepped, 10.0, duration, CADENCE, CADENCE), CADENCE)
+    assert result['shape_dbic'] < 0 and result['shape_alternative'] == 'step'
+    # a 5 h oscillation of 20 ppt peak to peak: its minimum looks like a dip
+    pulsating = noise + 1e-2 * np.sin(2 * np.pi * (time - 10.0) / (5 / 24) + np.pi / 2)
+    result = shape_test(time, pulsating, fit_event(time, pulsating, 10.0 + 2.5 / 24, duration, CADENCE, CADENCE),
+                        CADENCE)
+    assert result['shape_dbic'] < 0 and result['shape_alternative'] == 'sinusoid'
+    # a brightening of the same size about one duration wide right before a smooth decrease
+    ramp = noise + 5e-3 * np.exp(-0.5 * ((time - (10.0 - 1.2 * duration)) / duration) ** 2)
+    result = shape_test(time, ramp, fit_event(time, ramp, 10.0, duration, CADENCE, CADENCE), CADENCE)
+    assert result['shape_dbic'] < 0
+
+
+def test_shape_test_reports_nan_without_data():
+    time = np.arange(0, 0.01, CADENCE)
+    fit = {'t0': 0.005, 'duration': 0.1}
+    assert np.isnan(shape_test(time, np.ones(len(time)), fit, CADENCE)['shape_dbic'])
