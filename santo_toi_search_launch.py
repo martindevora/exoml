@@ -51,7 +51,7 @@ import pandas as pd
 from exoml.santo.santo_predict_generator import load_prediction_file
 from exoml.santo.single_transits import CharacterizationOptions, StarParameters, characterize_event, \
     duplicate_events, event_seed, AUXILIARY_COLUMNS, AUXILIARY_FLAG_NAMES, auxiliary_from_lc_data, \
-    known_transits_from_tois, known_transits_mask, momentum_dump_times, select_event
+    known_transits_from_archive, known_transits_from_tois, known_transits_mask, momentum_dump_times, select_event
 from exoml.santo.single_transits.plots import characterization_title, plot_auxiliary, plot_characterization, \
     plot_event, plot_significance
 from exoml.santo.single_transits.regions import STATS_COLUMNS
@@ -164,6 +164,21 @@ def build_target(object_id, sector, cadence, target_dir, cache_dir, attempts=3):
     return lcbuild, dump_times
 
 
+def known_transits_of(object_id, tois_df, args):
+    """
+    Known transits of a target: its TOIs (global tolerance) and, with ``--confirmed-planets``,
+    the planets of the NASA Exoplanet Archive table (``tic_id`` column; their own tolerance,
+    see ``known_transits_from_archive``).
+    """
+    known = known_transits_from_tois(tois_df.loc[tois_df['Object Id'] == object_id])
+    if getattr(args, 'confirmed_planets', None):
+        if not hasattr(args, '_confirmed_planets_df'):
+            args._confirmed_planets_df = pd.read_csv(args.confirmed_planets)
+        planets = args._confirmed_planets_df
+        known += known_transits_from_archive(planets.loc[planets['tic_id'] == object_id])
+    return known
+
+
 def vet_stage(args):
     import socket
     from watson.watson import Watson, SingleTransitProcessInput
@@ -195,7 +210,7 @@ def vet_stage(args):
         try:
             content, time_key, flux_key, _ = load_prediction_file(f"{args.lcs_dir}/{target_file}")
             time, flux = content[time_key], content[flux_key]
-            known_transits = known_transits_from_tois(tois_df.loc[tois_df['Object Id'] == object_id])
+            known_transits = known_transits_of(object_id, tois_df, args)
             known_mask = known_transits_mask(time, known_transits)
             time, flux = time[~known_mask], flux[~known_mask]
             snr = None if args.keep_unmeasured else row['snr']
@@ -299,7 +314,8 @@ def fit_one_event(args, row, tois_df, other_t0s, period_inputs=None):
     auxiliary = auxiliary_series(f"{args.out_dir}/{object_id}")
     characterized = characterize_event(time, flux, row['t0'], int(row['duration_points']), args.cadence,
                                        scores=scores, star=star_from_tois(tois),
-                                       known_transits=known_transits_from_tois(tois), other_event_times=other_t0s,
+                                       known_transits=known_transits_of(object_id, tois_df, args),
+                                       other_event_times=other_t0s,
                                        options=characterization_options(args), seed=event_seed(object_id, row['t0']),
                                        auxiliary=auxiliary, period_inputs=period_inputs)
     result = {'target_file': row['target_file'], 'object_id': object_id, 'max_score': row['max_score'],
@@ -498,6 +514,9 @@ def main():
     parser.add_argument('--out-dir', required=True, help="Output directory, never the input one.")
     parser.add_argument('--model', help="SANTO model file (predict stage).")
     parser.add_argument('--tois', default=os.path.expanduser('~') + '/.sherlockpipe/tois.csv')
+    parser.add_argument('--confirmed-planets',
+                        help="NASA Exoplanet Archive table (pscomppars columns with tic_id) of published planets to "
+                             "mask and exclude as known transits, besides the TOIs.")
     parser.add_argument('--cache-dir', default=os.path.expanduser('~') + '/', help="lcbuilder caches root.")
     parser.add_argument('--batch-size', type=int, default=1024)
     parser.add_argument('--threshold', type=float, default=0.5)

@@ -174,3 +174,23 @@ def test_tois_ephemeris_errors_are_read():
                          'OI': ['TOI 1.01'], 'Epoch (BJD) err': [0.01], 'Period (days) err': [np.nan]})
     transit = known_transits_from_tois(tois)[0]
     assert transit.epoch_err == 0.01 and transit.period_err == 0.0
+
+
+def test_published_planets_use_their_own_tolerance():
+    import pandas as pd
+    from exoml.santo.single_transits import close_to_known_transit, known_transits_from_archive, near_known_transit
+    planets = pd.DataFrame([
+        {'pl_name': 'P c', 'pl_tranmid': 2457100.0, 'pl_orbper': 1.75, 'pl_trandur': 0.8,
+         'pl_tranmiderr1': 2e-4, 'pl_tranmiderr2': -2e-4, 'pl_orbpererr1': 1e-6, 'pl_orbpererr2': -1e-6},
+        {'pl_name': 'RV d', 'pl_tranmid': 2457100.0, 'pl_orbper': 26.0, 'pl_trandur': np.nan}])
+    known = known_transits_from_archive(planets)
+    assert [transit.name for transit in known] == ['P c'] and known[0].tolerance_days == 0.0
+    # 1.6 h from a 0.8 h transit: not the same transit, but next to it
+    t0 = 100.0 + 20 * 1.75 + 1.6 / 24
+    assert close_to_known_transit(t0, known, tolerance_days=0.1) is None
+    assert near_known_transit(t0, known, tolerance_days=0.1).name == 'P c'
+    # overlapping the transit, it is the known planet
+    assert close_to_known_transit(t0 - 1.0 / 24, known, tolerance_days=0.1).name == 'P c'
+    # a TOI with the same ephemeris keeps the global tolerance of 0.1 d
+    toi = [KnownTransit(epoch=100.0, period=1.75, duration=0.8 / 24, name='TOI')]
+    assert close_to_known_transit(t0, toi, tolerance_days=0.1).name == 'TOI'

@@ -28,7 +28,7 @@ from exoml.santo.single_transits.characterization import CharacterizationOptions
     period_constraints
 from exoml.santo.single_transits.vetting import AUXILIARY_COLUMNS, AUXILIARY_FLAG_NAMES, AUXILIARY_FLAGS, \
     AUXILIARY_SERIES, auxiliary_from_lc_data, vet_auxiliary
-from exoml.santo.single_transits.ephemerides import KnownTransit, close_to_known_transit, known_transits_from_tois, \
-    known_transits_mask, near_secondary_eclipse
+from exoml.santo.single_transits.ephemerides import KnownTransit, close_to_known_transit, known_transits_from_archive, \
+    known_transits_from_tois, known_transits_mask, near_known_transit, near_secondary_eclipse
 from exoml.santo.single_transits.regions import STATS_COLUMNS, classify_regions, detect_events, score_extent
 from exoml.santo.single_transits.selection import momentum_dump_times, select_event

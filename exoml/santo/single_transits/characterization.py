@@ -14,7 +14,7 @@ import numpy as np
 
 from exoml.santo.single_transits import fit as stfit
 from exoml.santo.single_transits.ephemerides import close_to_known_transit, known_transits_mask, \
-    near_secondary_eclipse
+    near_known_transit, near_secondary_eclipse
 from exoml.santo.single_transits.regions import score_extent
 from exoml.santo.single_transits.selection import default_max_gap_s
 from exoml.santo.single_transits.vetting import vet_auxiliary
@@ -290,7 +290,9 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
         (most allowed periods are grazing transits, so the radius is a lower limit),
         ``possible_repeat``, ``no_star``, ``no_null`` (no usable random window, so no
         significance), ``secondary_phase`` (at phase 0.5 of a known
-        transit, a possible secondary eclipse; ``secondary_of`` names it) and the auxiliary
+        transit, a possible secondary eclipse; ``secondary_of`` names it), ``near_known_transit``
+        (within the global tolerance of a known transit with its own smaller tolerance, i.e. a
+        published planet whose transit does not overlap the event; ``near_known_of``) and the auxiliary
         series flags (``centroid_shift``, ``motion_event``, ``motion_explains_dip``,
         ``background_event``, ``background_explains_dip``; see :mod:`vetting`).
     """
@@ -320,6 +322,7 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     keep = valid & ~known_transits_mask(time, known_transits)
     time, flux = time[keep], flux[keep]
     secondary = near_secondary_eclipse(t0, known_transits, options.known_transit_tolerance_days)
+    near_known = near_known_transit(t0, known_transits, options.known_transit_tolerance_days)
     fit = stfit.fit_event(time, flux, t0_guess, duration_guess, exposure_days, cadence_days,
                           min_max_duration=options.min_max_duration_days)
     if fit is None:
@@ -387,6 +390,9 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     if secondary is not None:
         flags.append('secondary_phase')
         result['secondary_of'] = secondary.name
+    if near_known is not None:
+        flags.append('near_known_transit')
+        result['near_known_of'] = near_known.name
     period_columns, period_flags, period_status, periods, allowed = period_constraints(
         time, flux, fit, star, beta, exposure_days, cadence_days, options,
         rng=None if seed is None else [seed, 2])

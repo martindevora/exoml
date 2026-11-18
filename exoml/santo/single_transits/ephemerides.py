@@ -27,6 +27,11 @@ class KnownTransit:
     epoch_err, period_err : float
         1-sigma ephemeris uncertainties in days (0 when unknown). Catalog ephemerides
         propagated over many cycles can drift by more than a transit duration.
+    tolerance_days : float, optional
+        Minimum tolerance of :func:`close_to_known_transit` for this signal, overriding the
+        global one: 0 for published planets with reliable ephemerides, so an event is the
+        same transit only when the two transits overlap or it lies within the propagated
+        ephemeris uncertainty.
     """
     epoch: float
     period: float
@@ -34,6 +39,7 @@ class KnownTransit:
     name: str = ''
     epoch_err: float = 0.0
     period_err: float = 0.0
+    tolerance_days: float = None
 
     def time_uncertainty(self, ts):
         """1-sigma uncertainty of the predicted mid-transit closest to ``ts``."""
@@ -79,8 +85,21 @@ def close_to_known_transit(t0, known_transits, tolerance_days=0.1, duration_fact
     """
     for transit in known_transits:
         offset = nearest_epoch_offset(t0, transit.epoch, transit.period)
-        tolerance = max(tolerance_days, duration_factor * transit.duration, n_sigma * transit.time_uncertainty(t0))
+        minimum = tolerance_days if transit.tolerance_days is None else transit.tolerance_days
+        tolerance = max(minimum, duration_factor * transit.duration, n_sigma * transit.time_uncertainty(t0))
         if np.abs(offset) < tolerance:
+            return transit
+    return None
+
+
+def near_known_transit(t0, known_transits, tolerance_days=0.1):
+    """
+    The first known transit whose mid-time is closer to ``t0`` than ``tolerance_days``, or
+    ``None``: for events kept because the signal has its own (smaller) tolerance, a warning
+    that they lie next to a known transit.
+    """
+    for transit in known_transits:
+        if np.abs(nearest_epoch_offset(t0, transit.epoch, transit.period)) < tolerance_days:
             return transit
     return None
 
@@ -94,7 +113,8 @@ def near_secondary_eclipse(t0, known_transits, tolerance_days=0.1, duration_fact
         if not np.isfinite(transit.period) or transit.period <= 0:
             continue
         offset = nearest_epoch_offset(t0, transit.epoch + transit.period / 2, transit.period)
-        tolerance = max(tolerance_days, duration_factor * transit.duration, n_sigma * transit.time_uncertainty(t0))
+        minimum = tolerance_days if transit.tolerance_days is None else transit.tolerance_days
+        tolerance = max(minimum, duration_factor * transit.duration, n_sigma * transit.time_uncertainty(t0))
         if np.abs(offset) < tolerance:
             return transit
     return None
@@ -111,3 +131,26 @@ def known_transits_from_tois(tois, epoch_offset=2457000):
                          epoch_err=float(np.nan_to_num(toi.get('Epoch (BJD) err', 0.0))),
                          period_err=float(np.nan_to_num(toi.get('Period (days) err', 0.0))))
             for _, toi in tois.iterrows()]
+
+
+def known_transits_from_archive(planets, epoch_offset=2457000):
+    """
+    Converts rows of the NASA Exoplanet Archive planetary systems tables (``pl_name``,
+    ``pl_tranmid``, ``pl_orbper``, ``pl_trandur`` in hours, and the optional ``pl_tranmiderr1``,
+    ``pl_tranmiderr2``, ``pl_orbpererr1`` and ``pl_orbpererr2``) to :class:`KnownTransit` with
+    ``tolerance_days = 0``. Planets without a transit midtime or duration (e.g. planets found
+    by radial velocities that do not transit) are skipped.
+    """
+    def error(row, *keys):
+        values = [abs(float(row.get(key, np.nan))) for key in keys]
+        values = [value for value in values if np.isfinite(value)]
+        return max(values) if values else 0.0
+    transits = []
+    for _, planet in planets.iterrows():
+        if not (np.isfinite(planet.get('pl_tranmid', np.nan)) and np.isfinite(planet.get('pl_trandur', np.nan))):
+            continue
+        transits.append(KnownTransit(epoch=planet['pl_tranmid'] - epoch_offset, period=planet['pl_orbper'],
+                                     duration=planet['pl_trandur'] / 24, name=str(planet.get('pl_name', '')),
+                                     epoch_err=error(planet, 'pl_tranmiderr1', 'pl_tranmiderr2'),
+                                     period_err=error(planet, 'pl_orbpererr1', 'pl_orbpererr2'), tolerance_days=0.0))
+    return transits
