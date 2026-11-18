@@ -251,3 +251,19 @@ def test_a_significant_background_rise_as_deep_as_the_dip_explains_it_even_with_
                                    0.25, rng=0)
     assert 'background_event' in flags and 'background_explains_dip' in flags
     assert columns['background_fraction'] > 0.5
+
+
+def test_auxiliary_cadences_without_flux_are_ignored():
+    rng = np.random.default_rng(11)
+    cadence = 600 / 86400
+    time = np.arange(0, 12, cadence)
+    fit = {'t0': 6.0, 'duration': 0.25, 'depth': 2e-3, 'half_width': 0.75}
+    flux = 1 - 2e-3 * (np.abs(time - fit['t0']) < fit['duration'] / 2) + rng.normal(0, 3e-4, len(time))
+    background = 0.05 + rng.normal(0, 1e-4, len(time))
+    # scattered-light cadences: flagged, so the flux drops them, with a background 50 times higher
+    flagged = (time > 6.3) & (time < 6.5)
+    background[flagged] = 2.5
+    columns, flags = vet_auxiliary(time[~flagged], flux[~flagged], fit, {'background_flux': (time, background)},
+                                   cadence, cadence, 0.25, rng=0)
+    assert abs(columns['background_flux_shift']) < 1e-3
+    assert 'background_event' not in flags

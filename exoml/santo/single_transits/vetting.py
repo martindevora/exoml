@@ -74,6 +74,16 @@ def auxiliary_from_lc_data(lc_data):
     return series
 
 
+def matches_times(series_time, reference_time, tolerance):
+    """Whether each of ``series_time`` is within ``tolerance`` of a ``reference_time`` (sorted)."""
+    series_time = np.asarray(series_time, dtype=float)
+    if len(reference_time) == 0:
+        return np.zeros(len(series_time), dtype=bool)
+    index = np.clip(np.searchsorted(reference_time, series_time), 1, len(reference_time) - 1)
+    nearest = np.minimum(np.abs(series_time - reference_time[index - 1]), np.abs(series_time - reference_time[index]))
+    return np.isfinite(series_time) & (nearest <= tolerance)
+
+
 def high_pass(time, values, width_days):
     """
     ``values`` minus their running median over ``width_days`` (the slow component removed).
@@ -102,11 +112,12 @@ def high_pass(time, values, width_days):
     return filtered
 
 
-def interpolated_series(auxiliary, names, time, high_pass_days=None):
+def interpolated_series(auxiliary, names, time, high_pass_days=None, reference_time=None, tolerance=0.0):
     """
     The ``names`` series of ``auxiliary`` interpolated on ``time``, shape ``(len(time), k)``;
     None when any of them is missing or has too few valid values. With ``high_pass_days`` the
-    running median of that width is removed from each series first (:func:`high_pass`).
+    running median of that width is removed from each series first (:func:`high_pass`). With
+    ``reference_time`` (sorted) only the series cadences within ``tolerance`` of it are used.
     """
     if not names or not all(name in auxiliary for name in names):
         return None
@@ -114,6 +125,8 @@ def interpolated_series(auxiliary, names, time, high_pass_days=None):
     for name in names:
         series_time, series_values = (np.asarray(values, dtype=float) for values in auxiliary[name])
         valid = np.isfinite(series_time) & np.isfinite(series_values)
+        if reference_time is not None:
+            valid &= matches_times(series_time, reference_time, tolerance)
         if np.sum(valid) < 10:
             return None
         order = np.argsort(series_time[valid])
@@ -165,12 +178,17 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
     scan_step = max(fit['duration'] / 2, cadence_days)
     block_size = int(np.ceil(2 * fit['duration'] / scan_step))
     columns, flags = {}, []
+    # only the cadences of the light curve: the others (NaN or flagged flux, e.g. scattered light)
+    # can have backgrounds or centroids tens of times off and dominate the fits
+    flux_time = np.sort(np.asarray(usable_time if usable_time is not None else time, dtype=float))
     for name, (series_time, series_values) in auxiliary.items():
         series_time = np.asarray(series_time, dtype=float)
         series_values = np.asarray(series_values, dtype=float)
-        valid = np.isfinite(series_time) & np.isfinite(series_values)
+        valid = np.isfinite(series_time) & np.isfinite(series_values) & \
+            matches_times(series_time, flux_time, cadence_days / 2)
         keep = valid & ~known_transits_mask(series_time, known_transits)
-        regressors = interpolated_series(auxiliary, AUXILIARY_REGRESSORS.get(name, ()), series_time)
+        regressors = interpolated_series(auxiliary, AUXILIARY_REGRESSORS.get(name, ()), series_time,
+                                         reference_time=flux_time, tolerance=cadence_days / 2)
         if name in AUXILIARY_REGRESSORS:
             columns[f"{name}_decorrelated"] = regressors is not None
         def test(window_fit):
@@ -200,7 +218,8 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
     plain = None
     for key, names in FLUX_REGRESSORS.items():
         regressors = interpolated_series(auxiliary, names, time,
-                                         high_pass_days=FLUX_REGRESSOR_HIGH_PASS_DURATIONS * fit['duration'])
+                                         high_pass_days=FLUX_REGRESSOR_HIGH_PASS_DURATIONS * fit['duration'],
+                                         reference_time=flux_time, tolerance=cadence_days / 2)
         if regressors is None:
             continue
         if plain is None:
