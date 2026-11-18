@@ -363,6 +363,7 @@ def injection_recovery(time, flux, fit, exposure_days, cadence_days, max_gap_day
 
 
 MIN_NULL_FIT = 30
+MIN_T_DOF = 3.0
 FAP_BOOTSTRAP_SAMPLES = 1000
 FAP_UPPER_PERCENTILE = 95
 
@@ -569,6 +570,11 @@ def auxiliary_signal(time, values, fit, exposure_days, cadence_days, max_gap_day
     # a single light curve has too few independent windows for small empirical probabilities: a
     # Student t fitted to the nulls models their heavy tails and gives the tail probability
     df, t_loc, t_scale = stats.t.fit(nulls)
+    if df < MIN_T_DOF:
+        # with few nulls the fit can choose Cauchy-like tails under which no change is ever
+        # significant; the measured tails (1.5-6 per cent beyond 3 robust sigma) need finite variance
+        df = MIN_T_DOF
+        t_loc, t_scale = stats.t.fit(nulls, f0=df)[1:]
     z = (shift - t_loc) / t_scale
     if sign == 0:
         p_value = 2 * stats.t.sf(abs(z), df)
