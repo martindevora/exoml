@@ -476,6 +476,21 @@ class SANTO(WithLogging):
                     plt.clf()
         return local_maxima_indexes
 
+    def evaluate_packed(self, dataset_dir, split='test', threshold=0.5, batch_size=256, output_dir=None):
+        """
+        Scores the windows of ``split`` of a packed set (santo_real_data_generator) with the loaded model and returns
+        the summary of exoml.santo.santo_evaluation (transit recall, false regions, cadence precision and recall,
+        by mission, cadence and duration). The test split is meant to be evaluated once, after the model is chosen.
+        """
+        from exoml.santo.santo_evaluation import evaluate_packed
+        summary, transits, windows = evaluate_packed(self.model, dataset_dir, split, threshold, batch_size)
+        if output_dir is not None:
+            os.makedirs(output_dir, exist_ok=True)
+            summary.to_csv(os.path.join(output_dir, f"evaluation_{split}_summary.csv"), index=False)
+            transits.to_csv(os.path.join(output_dir, f"evaluation_{split}_transits.csv"), index=False)
+            windows.to_csv(os.path.join(output_dir, f"evaluation_{split}_windows.csv"), index=False)
+        return summary
+
     def load_model(self, dir, custom_objects={}, compile=False):
         custom_objects['WarmUpAndLinDecreaseCallback'] = WarmUpAndLinDecreaseCallback
         custom_objects['ThresholdAtPrecision'] = None

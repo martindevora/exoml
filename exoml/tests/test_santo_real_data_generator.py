@@ -161,3 +161,36 @@ def test_star_split_fractions():
     splits = pd.Series([split_of(f"TIC {i}", 0.1, 0.1) for i in range(20000)]).value_counts(normalize=True)
     assert abs(splits['test'] - 0.1) < 0.01 and abs(splits['validation'] - 0.1) < 0.01
     assert split_of('TIC 5', 0.1, 0.1) == split_of('TIC 5', 0.1, 0.1)
+
+
+def test_evaluation_counts_transits_and_false_regions(tmp_path):
+    from exoml.santo.santo_evaluation import evaluate_packed, runs
+
+    assert runs(np.array([0, 1, 1, 0, 1], bool)) == [(1, 3), (4, 5)]
+
+    class TagEcho:
+        """Scores 0.9 on the tagged cadences of the batch (looked up by flux row) and on cadence 5 of every window."""
+        def __init__(self, tags):
+            self.tags, self.row = tags, 0
+
+        def predict_on_batch(self, inputs):
+            flux, _ = inputs
+            out = self.tags[self.row:self.row + len(flux)].astype(float) * 0.9
+            out[:, 5] = 0.9
+            self.row += len(flux)
+            return out
+
+    time, flux = _light_curve(days=10, gap=(5.0, 5.5))
+    config = DatasetConfig(input_size=500, realizations=2, keep_negative_windows=1.0, validation_fraction=0,
+                           test_fraction=1.0, injection=InjectionConfig(planets_probabilities=(0, 1, 0, 0),
+                                                                        period_days=(1.0, 3.0)))
+    generator = SantoRealDataGenerator(str(tmp_path), config, seed=2)
+    generator.process('TIC 7', 'TESS', 's001', time, flux)
+    generator.finalize()
+    tags = np.load(tmp_path / 'test_tags.npy')
+    summary, transits, windows = evaluate_packed(TagEcho(tags), str(tmp_path), 'test', batch_size=3)
+    overall = summary[summary['group'] == 'all'].iloc[0]
+    assert len(transits) > 0 and overall['transit_recall'] == 1.0
+    expected_false = len(tags) - int(np.sum(tags[:, 5] > 0))   # one false region per window at cadence 5
+    assert windows['false_regions'].sum() == expected_false
+    assert set(summary['group']) >= {'all', 'mission', 'cadence_bin', 'duration_bin'}
