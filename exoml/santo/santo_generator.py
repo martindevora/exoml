@@ -132,7 +132,8 @@ class SantoArrayGenerator(Sequence):
     def __getitem__(self, index):
         rows = np.sort(self.indexes[index * self.batch_size:(index + 1) * self.batch_size])
         flux = np.asarray(self.flux[rows], dtype=np.float32) / 2
-        return [flux, np.asarray(self.cadence[rows], dtype=np.float32)], np.asarray(self.tags[rows], dtype=np.float32)
+        # tuples, not lists: Keras 3 builds its dataset signature from the batch structure
+        return (flux, np.asarray(self.cadence[rows], dtype=np.float32)), np.asarray(self.tags[rows], dtype=np.float32)
 
     def on_epoch_end(self):
         if self.shuffle:
