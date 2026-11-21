@@ -58,6 +58,8 @@ def main():
     parser.add_argument('--seed', type=int, default=20261121)
     parser.add_argument('--training-limit', type=int, default=None, help='windows (smoke tests)')
     parser.add_argument('--evaluation-limit', type=int, default=None, help='validation windows (smoke tests)')
+    parser.add_argument('--lr-patience', type=int, default=2,
+                        help='epochs without val_loss improvement before halving the learning rate (0: never)')
     parser.add_argument('--from-scratch', action='store_true',
                         help='same architecture as --model with fresh random weights (baseline for the fine-tuning)')
     args = parser.parse_args()
@@ -88,8 +90,9 @@ def main():
     callbacks = [keras.callbacks.ModelCheckpoint(best, monitor='val_pr_auc', mode='max', save_best_only=True),
                  keras.callbacks.EarlyStopping(monitor='val_pr_auc', mode='max', patience=args.patience,
                                                restore_best_weights=True),
-                 keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=2),
                  keras.callbacks.CSVLogger(os.path.join(args.output_dir, 'history.csv'))]
+    if args.lr_patience > 0:
+        callbacks.append(keras.callbacks.ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=args.lr_patience))
     model.fit(train, validation_data=validation, epochs=args.epochs, callbacks=callbacks, verbose=2)
     finetuned = validation_summary(model, args, 'finetuned')
     commit, dirty = git_state(os.path.dirname(os.path.abspath(__file__)))
