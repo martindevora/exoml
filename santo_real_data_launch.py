@@ -5,8 +5,9 @@ Builds the SANTO training / validation set from real light curves of several mis
 Every light curve is injected at its native cadence and each realization is binned to a cadence drawn uniformly in
 60-1800 s, so the network does not depend on the cadences of one mission. Excluded so that no real transit or
 eclipse is labelled as a negative and no star of the SANTO calibration or searches is used for training: TOI hosts,
-confirmed-planet hosts, KOIs, the TESS (Prsa et al. 2022) and Kepler (Kirk et al. 2016) eclipsing binaries, Gaia DR3
-eclipsing binaries (NGTS), and every star with a light curve in --exclude-lcs-dirs.
+confirmed-planet hosts, KOIs, the TESS (Prsa et al. 2022) and Kepler (Kirk et al. 2016) eclipsing binaries, NGTS stars
+within 10 arcsec of a TOI or confirmed planet (Gaia DR3 eclipsing binaries only with --ngts-gaia-check), and every
+star with a light curve in --exclude-lcs-dirs.
 
 Usage:
     python santo_real_data_launch.py --output-dir /mnt/e/data/scratch/ml/santo/training_data \
@@ -54,6 +55,7 @@ def main():
     parser.add_argument('--tois', default=os.path.expanduser('~/.sherlockpipe/tois.csv'))
     parser.add_argument('--exofop-tois', default=None)
     parser.add_argument('--exclude-lcs-dirs', nargs='*', default=[])
+    parser.add_argument('--ngts-gaia-check', action='store_true')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)-8s %(message)s',
                         handlers=[logging.StreamHandler(sys.stdout)])
@@ -73,7 +75,7 @@ def main():
             table = sources.kepler_candidates(source, args.sources_dir)
         else:
             table = sources.ngts_candidates(args.sources_dir)
-        chosen = sources.select(table, excluded, count, rng, args.sources_dir)
+        chosen = sources.select(table, excluded, count, rng, args.sources_dir, args.ngts_gaia_check)
         logging.info(f"{source}: {len(table)} candidate files, {len(chosen)} selected")
         selected.append(chosen)
     selected = pd.concat(selected, ignore_index=True)

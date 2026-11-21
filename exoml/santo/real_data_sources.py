@@ -61,7 +61,7 @@ def tap(url, query, path, extra=None):
     """Synchronous TAP query cached in ``path`` as csv (a VOTable or error answer is removed and raises)."""
     fields = {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'RESPONSEFORMAT': 'csv', 'QUERY': query,
               **(extra or {})}
-    fetch(url, path, data=fields, get=True)   # MAST ignores the format of POST queries
+    fetch(url, path, data=fields, get=url == MAST_CAOM_TAP)   # MAST ignores the format of POST queries
     with open(path) as file:
         head = file.read(200)
     if head.lstrip().startswith('<'):
@@ -176,7 +176,8 @@ def ngts_candidates(cache_dir, max_mag=NGTS_MAX_MAG):
     table = tap(ESO_CATALOGUE_TAP, f"select SOURCE_ID, RA_NGTS, DEC_NGTS, NGTS_MAG, GAIA_DR2_ID from "
                                    f"safcat.NGTS_SOURCE_CAT_V2 where NGTS_MAG < {max_mag}",
                 os.path.join(cache_dir, 'catalogs', f'ngts_dr2_sources_mag{max_mag}.csv'), {'MAXREC': 2000000})
-    table['gaia_dr2'] = pd.to_numeric(table['GAIA_DR2_ID'].astype(str).str.strip(), errors='coerce')
+    # 19-digit identifiers: parsed as exact integers (float64 keeps only ~16 digits)
+    table['gaia_dr2'] = [int(v) if v.isdigit() else -1 for v in table['GAIA_DR2_ID'].astype(str).str.strip()]
     return pd.DataFrame({'source': 'ngts', 'mission': 'NGTS', 'object_id': table['SOURCE_ID'], 'label': 'dr2',
                          'ra': table['RA_NGTS'], 'dec': table['DEC_NGTS'], 'mag': table['NGTS_MAG'],
                          'gaia_dr2': table['gaia_dr2'], 'url': '', 'file': ''})
@@ -184,7 +185,7 @@ def ngts_candidates(cache_dir, max_mag=NGTS_MAX_MAG):
 
 def gaia_eclipsing_and_parameters(dr2_ids, cache_dir, chunk=400):
     """Gaia DR3 eclipsing binaries and GSP-Phot radius/logg of the DR3 counterparts of ``dr2_ids``."""
-    dr2_ids = sorted({int(i) for i in dr2_ids if np.isfinite(i)})
+    dr2_ids = sorted({int(i) for i in dr2_ids if int(i) > 0})
     eclipsing, parameters = set(), {}
     for start in range(0, len(dr2_ids), chunk):
         part = dr2_ids[start:start + chunk]
@@ -201,8 +202,13 @@ def gaia_eclipsing_and_parameters(dr2_ids, cache_dir, chunk=400):
     return eclipsing, parameters
 
 
-def select(table, excluded, count, rng, cache_dir=None):
-    """Random ``count`` stars of ``table`` not excluded (one file per star)."""
+def select(table, excluded, count, rng, cache_dir=None, gaia_check=False):
+    """
+    Random ``count`` stars of ``table`` not excluded (one file per star). Surveys without TIC/KIC identifiers (NGTS)
+    are matched by sky position with the TOIs and confirmed planets; with ``gaia_check`` also with the Gaia DR3
+    eclipsing binaries and GSP-Phot radius/logg through the DR2 identifiers of the catalogue (the ESO NGTS DR2
+    catalogue stores them rounded for about 80 % of the stars, so this check is partial and off by default).
+    """
     if len(table) == 0 or count <= 0:
         return table.head(0)
     keep = np.ones(len(table), bool)
@@ -214,12 +220,11 @@ def select(table, excluded, count, rng, cache_dir=None):
     if 'ra' in table:   # surveys without catalogue identifiers: sky match, then Gaia eclipsing binaries
         table = table.head(count * 3)
         table = table.loc[~near_any(table['ra'], table['dec'], excluded['sky'])]
-        eclipsing, parameters = gaia_eclipsing_and_parameters(table['gaia_dr2'], cache_dir)
+        eclipsing, parameters = gaia_eclipsing_and_parameters(table['gaia_dr2'], cache_dir) if gaia_check \
+            else (set(), {})
         table = table.loc[~table['gaia_dr2'].isin(eclipsing)].copy()
-        table['star_radius'] = [parameters.get(int(g), (np.nan, np.nan))[0] if np.isfinite(g) else np.nan
-                                for g in table['gaia_dr2']]
-        table['star_logg'] = [parameters.get(int(g), (np.nan, np.nan))[1] if np.isfinite(g) else np.nan
-                              for g in table['gaia_dr2']]
+        table['star_radius'] = [parameters.get(int(g), (np.nan, np.nan))[0] for g in table['gaia_dr2']]
+        table['star_logg'] = [parameters.get(int(g), (np.nan, np.nan))[1] for g in table['gaia_dr2']]
     return table.head(count).reset_index(drop=True)
 
 
