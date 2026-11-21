@@ -69,7 +69,7 @@ def test_windows_are_readable_by_the_training_generator(tmp_path):
     summary = generator.finalize()
     segments = pd.read_csv(tmp_path / 'segments.csv')
     assert summary['windows'] == len(segments) and (segments['positive_cadences'] > 0).any()
-    assert set(segments['split']) == {split_of('TIC 123', 0.1)}
+    assert set(segments['split']) == {split_of('TIC 123', 0.1, 0.1)}
     window = np.loadtxt(segments['name'].iloc[0], delimiter=',')
     assert window.shape == (4, 500)
     real = window[1] != 0
@@ -155,3 +155,9 @@ def test_packed_arrays_match_the_csv_windows_and_feed_training(tmp_path):
     shuffled = SantoArrayGenerator(str(tmp_path), 'train', batch_size=4, shuffle=True)
     first = shuffled.indexes.copy(); shuffled.on_epoch_end()
     assert len(shuffled) == (segments['split'] == 'train').sum() // 4 and not np.array_equal(first, shuffled.indexes)
+
+
+def test_star_split_fractions():
+    splits = pd.Series([split_of(f"TIC {i}", 0.1, 0.1) for i in range(20000)]).value_counts(normalize=True)
+    assert abs(splits['test'] - 0.1) < 0.01 and abs(splits['validation'] - 0.1) < 0.01
+    assert split_of('TIC 5', 0.1, 0.1) == split_of('TIC 5', 0.1, 0.1)

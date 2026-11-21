@@ -23,7 +23,8 @@ row ``i`` of the arrays being the row of ``segments.csv`` with that split and ``
 window is also written as the csv of the synthetic set read by ``SantoGenerator`` (rows: time step, flux, injected
 model, tags).
 
-The train / validation split is made by star, so that windows of the same star never fall in both.
+The train / validation / test split is made by star (hash of the identifier), so that windows of one star never
+fall in two splits; the test split is meant to be used only once, after the model is chosen.
 """
 import json
 import logging
@@ -71,6 +72,7 @@ class DatasetConfig:
     max_windows_per_realization: int = 12          # windows with tags first, then random windows without tags
     write_csv: bool = False                        # also one csv per window (format of the synthetic set)
     validation_fraction: float = 0.1
+    test_fraction: float = 0.1                     # stars kept out of training and model selection
     realizations: int = 2                          # injection realizations per light curve
     injection: InjectionConfig = field(default_factory=InjectionConfig)
 
@@ -227,8 +229,12 @@ def santo_cadence_hours(cadence_row, zero_epsilon=1e-7):
     return min(hours, 1 - zero_epsilon)
 
 
-def split_of(object_id, validation_fraction):
-    return 'validation' if zlib.crc32(str(object_id).encode()) % 1000 < validation_fraction * 1000 else 'train'
+def split_of(object_id, validation_fraction, test_fraction=0.0):
+    """Star-level split from a hash of the identifier: test, validation or train."""
+    value = zlib.crc32(str(object_id).encode()) % 1000
+    if value < test_fraction * 1000:
+        return 'test'
+    return 'validation' if value < (test_fraction + validation_fraction) * 1000 else 'train'
 
 
 class SantoRealDataGenerator:
@@ -264,7 +270,7 @@ class SantoRealDataGenerator:
         config, injection = self.config, self.config.injection
         key = self.curve_key(object_id, mission, label)
         rng = np.random.default_rng([self.seed, zlib.crc32(key.encode())])
-        split = split_of(object_id, config.validation_fraction)
+        split = split_of(object_id, config.validation_fraction, config.test_fraction)
         radius, mass, from_header = star_from_header(star_radius, star_logg, rng, injection)
         segments, planets_rows = [], []
         fluxes, tag_rows, cadence_hours = [], [], []
@@ -341,7 +347,7 @@ class SantoRealDataGenerator:
                 parts.append((name[:-5], [row['split'] for row in part['segments']]))
         segments, planets = pd.DataFrame(segments), pd.DataFrame(planets)
         size = self.config.input_size
-        for split in ('train', 'validation'):
+        for split in ('train', 'validation', 'test'):
             count = int((segments['split'] == split).sum()) if len(segments) else 0
             arrays = {'flux': open_memmap(os.path.join(self.output_dir, f"{split}_flux.npy"), 'w+', np.float32, (count, size)),
                       'tags': open_memmap(os.path.join(self.output_dir, f"{split}_tags.npy"), 'w+', np.uint8, (count, size)),
