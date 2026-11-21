@@ -65,8 +65,8 @@ class DatasetConfig:
     min_gap_days: float = 0.25
     tag_epsilon: float = 1e-7
     keep_negative_windows: float = 0.5             # fraction of the windows without tags that are written
-    min_data_fraction: float = 0.25                # windows with less real data than this are dropped (ground-based
-                                                   # nights fill about a third of a window at short cadence)
+    min_data_fraction: float = 0.04                # windows with less real data than this are dropped (NGTS shares
+                                                   # its nights among fields: about 10 % of a gap-filled window)
     cadence_range_seconds: tuple = (60.0, 1800.0)  # uniform; binned from the native cadence
     min_bin_fill: float = 0.5                      # bins with fewer native cadences than this fraction are dropped
     max_windows_per_realization: int = 12          # windows with tags first, then random windows without tags
@@ -278,7 +278,7 @@ class SantoRealDataGenerator:
         low, high = (c / 86400 for c in config.cadence_range_seconds)
         if len(time) >= 100 and np.isfinite(native) and native > 0:
             for realization in range(config.realizations):
-                cadence = native if native >= 0.99 * high else float(rng.uniform(max(low, native), high))
+                cadence = native if native >= 0.9 * high else float(rng.uniform(max(low, native), high))
                 binned_time, (binned_flux,) = bin_light_curve(time, flux[None, :], native, cadence,
                                                               config.min_bin_fill)
                 if len(binned_time) < config.input_size // 10:

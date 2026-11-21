@@ -43,12 +43,13 @@ NGTS_MAX_MAG = 13.0
 MATCH_ARCSEC = 10.0
 
 
-def fetch(url, path, data=None, timeout=900):
-    """Downloads ``url`` to ``path`` unless it exists (``data``: form fields for a POST)."""
+def fetch(url, path, data=None, timeout=900, get=False):
+    """Downloads ``url`` to ``path`` unless it exists (``data``: form fields, sent by POST or, with ``get``, in the
+    query string)."""
     if os.path.exists(path) and os.path.getsize(path) > 0:
         return path
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    command = ['curl', '-s', '-f', '-L', '--retry', '3', '-m', str(timeout), '-o', path + '.part']
+    command = ['curl', '-s', '-f', '-L', '--retry', '3', '-m', str(timeout), '-o', path + '.part'] + (['-G'] if get else [])
     for key, value in (data or {}).items():
         command += ['--data-urlencode', f"{key}={value}"]
     subprocess.run(command + [url], check=True)
@@ -57,8 +58,16 @@ def fetch(url, path, data=None, timeout=900):
 
 
 def tap(url, query, path, extra=None):
-    fields = {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'QUERY': query, **(extra or {})}
-    return pd.read_csv(fetch(url, path, data=fields))
+    """Synchronous TAP query cached in ``path`` as csv (a VOTable or error answer is removed and raises)."""
+    fields = {'REQUEST': 'doQuery', 'LANG': 'ADQL', 'FORMAT': 'csv', 'RESPONSEFORMAT': 'csv', 'QUERY': query,
+              **(extra or {})}
+    fetch(url, path, data=fields, get=True)   # MAST ignores the format of POST queries
+    with open(path) as file:
+        head = file.read(200)
+    if head.lstrip().startswith('<'):
+        os.remove(path)
+        raise RuntimeError(f"TAP answer of {url} is not csv: {head[:120]!r}")
+    return pd.read_csv(path)
 
 
 def ids(values):
