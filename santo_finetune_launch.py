@@ -23,7 +23,8 @@ import numpy as np
 import tensorflow as tf
 from keras.losses import BinaryCrossentropy
 
-from exoml.santo.SANTO import SANTO
+from exoml.ml.model.base_model import HyperParams
+from exoml.santo.SANTO import SANTO, weighted_binary_crossentropy_param
 from exoml.santo.santo_evaluation import evaluate_packed
 from exoml.santo.santo_generator import SantoArrayGenerator
 
@@ -33,6 +34,16 @@ def git_state(here):
     dirty = bool(subprocess.run(['git', '-C', here, 'status', '--porcelain', '--untracked-files=no'],
                                 capture_output=True, text=True).stdout.strip())
     return commit, dirty
+
+
+def make_loss(name):
+    if name == 'bce':
+        return BinaryCrossentropy()
+    if name == 'focal':
+        return keras.losses.BinaryFocalCrossentropy(apply_class_balancing=True, alpha=0.75, gamma=2.0)
+    if name.startswith('weighted:'):
+        return weighted_binary_crossentropy_param(float(name.split(':', 1)[1]))
+    raise ValueError(f"Unknown loss {name}")
 
 
 def validation_summary(model, args, name):
@@ -61,7 +72,14 @@ def main():
     parser.add_argument('--lr-patience', type=int, default=2,
                         help='epochs without val_loss improvement before halving the learning rate (0: never)')
     parser.add_argument('--from-scratch', action='store_true',
-                        help='same architecture as --model with fresh random weights (baseline for the fine-tuning)')
+                        help='new SANTO network (SANTO.build_model) with fresh weights instead of fine-tuning --model')
+    parser.add_argument('--dropout', type=float, default=0.2, help='--from-scratch only')
+    parser.add_argument('--spatial-dropout', type=float, default=0.2, help='--from-scratch only')
+    parser.add_argument('--l2', type=float, default=0.0, help='--from-scratch only (dense layers)')
+    parser.add_argument('--augment', action='store_true',
+                        help='random time reversal, shift and depth scaling of the training batches')
+    parser.add_argument('--loss', default='bce',
+                        help="bce, focal (class-balanced, alpha 0.75, gamma 2) or weighted:<positive weight>")
     args = parser.parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)-8s %(message)s',
@@ -69,21 +87,21 @@ def main():
     keras.utils.set_random_seed(args.seed)
     logging.info(f"GPUs: {tf.config.list_physical_devices('GPU')}")
     santo = SANTO()
-    santo.load_model(args.model)
-    model = santo.model
     if args.from_scratch:
-        # fresh weights drawn from each layer's own initializers (clone_model cannot rebuild the custom layers)
-        for layer in model.layers:
-            for attribute, initializer in (('kernel', 'kernel_initializer'), ('bias', 'bias_initializer')):
-                if hasattr(layer, attribute) and hasattr(layer, initializer) and getattr(layer, attribute) is not None:
-                    variable = getattr(layer, attribute)
-                    variable.assign(getattr(layer, initializer)(variable.shape, variable.dtype))
+        hyperparams = HyperParams(dropout_rate=args.dropout, spatial_dropout_rate=args.spatial_dropout,
+                                  l2_regularization=args.l2, l1_regularization=0.0)
+        flux = np.load(f"{args.dataset_dir}/validation_flux.npy", mmap_mode='r')
+        model = santo.build_model(hyperparams, input_dim=flux.shape[1])
+        santo.set_model(model)
+    else:
+        santo.load_model(args.model)
+        model = santo.model
     baseline = validation_summary(model, args, 'start')
     train = SantoArrayGenerator(args.dataset_dir, 'train', args.batch_size, shuffle=True, seed=args.seed,
-                                limit=args.training_limit)
+                                limit=args.training_limit, augment=args.augment)
     validation = SantoArrayGenerator(args.dataset_dir, 'validation', args.batch_size, shuffle=False,
                                      limit=args.evaluation_limit)
-    model.compile(optimizer=keras.optimizers.Adam(args.learning_rate, clipnorm=2.0), loss=BinaryCrossentropy(),
+    model.compile(optimizer=keras.optimizers.Adam(args.learning_rate, clipnorm=2.0), loss=make_loss(args.loss),
                   # PrecisionAtRecall of Keras 3.3 calls numpy inside the compiled graph and fails: left out
                   metrics=[m for m in santo.instance_metrics() if not isinstance(m, keras.metrics.PrecisionAtRecall)])
     best = os.path.join(args.output_dir, 'SANTO_finetuned.keras')

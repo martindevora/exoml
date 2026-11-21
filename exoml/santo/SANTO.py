@@ -41,10 +41,11 @@ from exoml.santo.single_transits.regions import STATS_COLUMNS, classify_regions
 
 def weighted_binary_crossentropy_param(weight=1):
     def weighted_binary_crossentropy(y_true, y_pred, weight=weight):
-        y_true = K.clip(y_true, K.epsilon(), 1 - K.epsilon())
-        y_pred = K.clip(y_pred, K.epsilon(), 1 - K.epsilon())
-        logloss = -(y_true * K.log(y_pred) * weight + (1 - y_true) * K.log(1 - y_pred))
-        return K.mean(logloss, axis=-1)
+        epsilon = keras.config.epsilon()
+        y_true = keras.ops.clip(keras.ops.cast(y_true, y_pred.dtype), epsilon, 1 - epsilon)
+        y_pred = keras.ops.clip(y_pred, epsilon, 1 - epsilon)
+        logloss = -(y_true * keras.ops.log(y_pred) * weight + (1 - y_true) * keras.ops.log(1 - y_pred))
+        return keras.ops.mean(logloss, axis=-1)
 
     return weighted_binary_crossentropy
 
@@ -94,10 +95,13 @@ class SANTO(WithLogging):
         ModelWeightsLogger().log_model_weights(self.model)
         return self
 
-    def initialize(self, lcs_dir, output_dir, hyperparams: HyperParams, input_dim=500,
-                   cores=os.cpu_count() // 2, load_checkpoint=False):
+    def build_model(self, hyperparams: HyperParams, input_dim=500):
+        """
+        The SANTO network with fresh weights: flux window (input_dim, 1) plus cadence in hours, one sigmoid score per
+        cadence. Dropout, spatial dropout and L1/L2 (dense layers) come from ``hyperparams``.
+        """
         input_layer = keras.Input(shape=(input_dim, 1), name="input")
-        cadences_layer = keras.Input(shape=(1), name="cadences_input")
+        cadences_layer = keras.Input(shape=(1,), name="cadences_input")
         if self.transformer_layers > 0:
             outputs = TransformerClassifier(
                 num_heads=self.transformer_heads,
@@ -179,9 +183,13 @@ class SANTO(WithLogging):
             #                   kernel_regularizer=tf.keras.regularizers.L1L2(l1=hyperparams.l1_regularization, l2=hyperparams.l2_regularization))(flux_branch)
             flux_branch = keras.layers.Dropout(hyperparams.dropout_rate)(flux_branch)
             outputs: keras.layers.Layer = keras.layers.Dense(input_dim, activation="sigmoid")(flux_branch)
-        print("Preparing data sets")
-        self.model: keras.Model = keras.Model(inputs=[input_layer, cadences_layer], outputs=outputs)
+        return keras.Model(inputs=[input_layer, cadences_layer], outputs=outputs)
+
+    def initialize(self, lcs_dir, output_dir, hyperparams: HyperParams, input_dim=500,
+                   cores=os.cpu_count() // 2, load_checkpoint=False):
+        self.model = self.build_model(hyperparams, input_dim)
         self.model.run_eagerly = hyperparams.run_eagerly
+        print("Preparing data sets")
         model_path = output_dir + self._get_model_dir()
         train_filenames, validation_filenames, test_filenames = \
             self.prepare_training_data(lcs_dir, model_path, hyperparams.batch_size, hyperparams.train_percent,

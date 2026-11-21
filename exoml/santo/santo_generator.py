@@ -110,10 +110,19 @@ class SantoArrayGenerator(Sequence):
     ``santo_real_data_generator``), held in memory: no disk reads during training. Returns the same inputs as
     ``SantoGenerator``: ([flux / 2, cadence in hours], tags). Indices are reshuffled at every epoch end when
     ``shuffle``; the last incomplete batch is dropped, as in ``SantoGenerator``.
+
+    With ``augment`` (training only) every batch is transformed at random, so the network cannot memorize windows:
+    time reversal (transits are symmetric; flux and tags reversed together), a shift of up to ``max_shift`` of the
+    window with the uncovered part left as a gap (zeros), and a scaling of the flux deviations from 1 by a factor
+    log-uniform in ``scale_range`` (depth and noise scaled together, so the S/N is kept). Gaps stay zero.
     """
 
-    def __init__(self, dataset_dir, split, batch_size=500, shuffle=True, seed=0, in_memory=True, limit=None):
+    def __init__(self, dataset_dir, split, batch_size=500, shuffle=True, seed=0, in_memory=True, limit=None,
+                 augment=False, max_shift=0.25, scale_range=(0.7, 1.4)):
         super().__init__()
+        self.augment = augment
+        self.max_shift = max_shift
+        self.scale_range = scale_range
         mode = None if in_memory else 'r'
         self.flux = np.load(f"{dataset_dir}/{split}_flux.npy", mmap_mode=mode)
         self.tags = np.load(f"{dataset_dir}/{split}_tags.npy", mmap_mode=mode)
@@ -131,9 +140,29 @@ class SantoArrayGenerator(Sequence):
 
     def __getitem__(self, index):
         rows = np.sort(self.indexes[index * self.batch_size:(index + 1) * self.batch_size])
-        flux = np.asarray(self.flux[rows], dtype=np.float32) / 2
+        flux = np.asarray(self.flux[rows], dtype=np.float32)
+        tags = np.asarray(self.tags[rows], dtype=np.float32)
+        if self.augment:
+            flux, tags = self.augmented(flux, tags)
         # tuples, not lists: Keras 3 builds its dataset signature from the batch structure
-        return (flux, np.asarray(self.cadence[rows], dtype=np.float32)), np.asarray(self.tags[rows], dtype=np.float32)
+        return (flux / 2, np.asarray(self.cadence[rows], dtype=np.float32)), tags
+
+    def augmented(self, flux, tags):
+        """Random time reversal, shift (uncovered part as a gap) and scaling of the deviations from 1."""
+        reverse = self.rng.random(len(flux)) < 0.5
+        flux[reverse], tags[reverse] = flux[reverse, ::-1], tags[reverse, ::-1]
+        size = flux.shape[1]
+        limit = int(self.max_shift * size)
+        for row, shift in enumerate(self.rng.integers(-limit, limit + 1, len(flux))):
+            if shift == 0:
+                continue
+            flux[row], tags[row] = np.roll(flux[row], shift), np.roll(tags[row], shift)
+            uncovered = slice(0, shift) if shift > 0 else slice(size + shift, size)
+            flux[row, uncovered], tags[row, uncovered] = 0, 0
+        scale = np.exp(self.rng.uniform(*np.log(self.scale_range), len(flux)))[:, None].astype(np.float32)
+        data = flux != 0
+        flux = np.where(data, 1 + (flux - 1) * scale, 0).astype(np.float32)
+        return flux, tags
 
     def on_epoch_end(self):
         if self.shuffle:

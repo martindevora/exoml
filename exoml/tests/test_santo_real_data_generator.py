@@ -194,3 +194,24 @@ def test_evaluation_counts_transits_and_false_regions(tmp_path):
     expected_false = len(tags) - int(np.sum(tags[:, 5] > 0))   # one false region per window at cadence 5
     assert windows['false_regions'].sum() == expected_false
     assert set(summary['group']) >= {'all', 'mission', 'cadence_bin', 'duration_bin'}
+
+
+def test_array_generator_augmentation_keeps_tags_on_the_dip(tmp_path):
+    size, rows = 200, 64
+    flux = np.ones((rows, size), dtype=np.float32)
+    tags = np.zeros((rows, size), dtype=np.uint8)
+    flux[:, 50:60], tags[:, 50:60] = 0.99, 1
+    flux[:, 150:170] = 0  # gap
+    np.save(tmp_path / 'train_flux.npy', flux)
+    np.save(tmp_path / 'train_tags.npy', tags)
+    np.save(tmp_path / 'train_cadence.npy', np.full((rows, 1), 0.03, dtype=np.float32))
+    generator = SantoArrayGenerator(str(tmp_path), 'train', batch_size=rows, shuffle=True, augment=True, seed=3)
+    (augmented, _), augmented_tags = generator[0]
+    augmented = augmented * 2
+    data = augmented != 0
+    dip = data & (augmented < 1)
+    assert np.array_equal(dip, data & (augmented_tags > 0))
+    starts = np.argmax(augmented_tags > 0, axis=1)
+    assert len(np.unique(starts)) > 5  # shifted and reversed
+    depths = 1 - augmented[augmented_tags > 0]
+    assert depths.min() < 0.0095 and depths.max() > 0.0105  # scaled
