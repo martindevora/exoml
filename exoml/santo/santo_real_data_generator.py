@@ -1,15 +1,18 @@
 """
-SANTO training set from real TESS light curves with injected transits.
+SANTO training set from real light curves (any mission) with injected transits, at any cadence.
 
 The synthetic generator (``santo_test_data_generator``) trains SANTO on simulated noise and on transits of a solar star
 with b = 0 and P ~ N(10, 9.5) d, whose durations never exceed about 7 h. This generator injects physical transits
-(batman, quadratic limb darkening, exposure integration) into real SPOC / TESS-SPOC light curves, so that the
-negatives are real TESS noise and systematics and the positives cover periods up to 1000 d (durations up to about a
-day).
+(batman, quadratic limb darkening, integration over the native exposure) into real light curves (TESS, Kepler,
+ground-based surveys), so that the negatives are real instrumental and stellar noise and the positives cover periods
+up to 1000 d (durations up to about a day).
 
-Each light curve is prepared exactly as for the SANTO searches (PDCSAP flux over its median, finite values, no
-detrending), gap-filled as in the predictions (``fill_long_gaps``) and cut into windows of ``input_size`` cadences
-written in the format read by ``SantoGenerator``: one csv per window with four rows
+Each realization draws a cadence uniformly in ``cadence_range`` (60-1800 s by default, never below the native one):
+the light curve is injected at its native cadence and then binned to that cadence on a regular grid (empty or
+partially filled bins dropped), as an observation with that exposure would be. The binned curve is prepared exactly
+as for the SANTO searches (flux over its median, finite values, no detrending), gap-filled as in the predictions
+(``fill_long_gaps``) and cut into windows of ``input_size`` cadences written in the format read by
+``SantoGenerator``: one csv per window with four rows
 
     0. cadence row: time difference to the previous cadence (0 at padding, as in the predictions),
     1. flux (0 at gaps and padding),
@@ -21,6 +24,7 @@ The train / validation split is made by star, so that windows of the same star n
 import json
 import logging
 import os
+import re
 import zlib
 from dataclasses import asdict, dataclass, field
 
@@ -56,7 +60,11 @@ class DatasetConfig:
     min_gap_days: float = 0.25
     tag_epsilon: float = 1e-7
     keep_negative_windows: float = 0.5             # fraction of the windows without tags that are written
-    min_data_fraction: float = 0.5                 # windows with less real data than this are dropped
+    min_data_fraction: float = 0.25                # windows with less real data than this are dropped (ground-based
+                                                   # nights fill about a third of a window at short cadence)
+    cadence_range_seconds: tuple = (60.0, 1800.0)  # uniform; binned from the native cadence
+    min_bin_fill: float = 0.5                      # bins with fewer native cadences than this fraction are dropped
+    max_windows_per_realization: int = 12          # windows with tags first, then random windows without tags
     validation_fraction: float = 0.1
     realizations: int = 2                          # injection realizations per light curve
     injection: InjectionConfig = field(default_factory=InjectionConfig)
@@ -84,6 +92,27 @@ def prepare_light_curve(time, flux, quality=None, bitmask=None):
     flux = flux / np.median(flux)
     keep = (flux > 0) & (flux < 2)
     return time[keep], flux[keep]
+
+
+def bin_light_curve(time, values, native_cadence_days, cadence_days, min_bin_fill=0.5):
+    """
+    Means of ``values`` (one row per quantity) over a regular grid of ``cadence_days`` starting at ``time[0]``; bins
+    holding fewer than ``min_bin_fill`` of the expected native cadences are dropped. Returns the bin centres and the
+    binned rows. With ``cadence_days`` within 1 % of the native cadence the input is returned unchanged.
+    """
+    values = np.atleast_2d(values)
+    if abs(cadence_days / native_cadence_days - 1) < 0.01:
+        return time, values
+    index = np.floor((time - time[0]) / cadence_days).astype(np.int64)
+    unique, start, counts = np.unique(index, return_index=True, return_counts=True)
+    sums = np.add.reduceat(values, start, axis=1)
+    keep = counts >= min_bin_fill * cadence_days / native_cadence_days
+    centres = time[0] + (unique[keep] + 0.5) * cadence_days
+    return centres, sums[:, keep] / counts[keep]
+
+
+def native_cadence(time):
+    return float(np.median(np.diff(time)))
 
 
 def star_from_header(radius, logg, rng, config: InjectionConfig):
@@ -207,50 +236,70 @@ class SantoRealDataGenerator:
         os.makedirs(self.parts_dir, exist_ok=True)
 
     @staticmethod
-    def curve_key(object_id, sector, cadence):
-        return f"{str(object_id).replace('TIC ', '').strip()}_s{int(sector):03d}_c{int(cadence)}"
+    def curve_key(object_id, mission, label):
+        clean = lambda value: re.sub(r'[^A-Za-z0-9.+-]+', '', str(value))
+        return f"{clean(mission)}_{clean(object_id)}_{clean(label)}"
 
-    def done(self, object_id, sector, cadence):
-        return os.path.exists(os.path.join(self.parts_dir, f"{self.curve_key(object_id, sector, cadence)}.json"))
+    def done(self, object_id, mission, label):
+        return os.path.exists(os.path.join(self.parts_dir, f"{self.curve_key(object_id, mission, label)}.json"))
 
-    def process(self, object_id, sector, cadence, time, flux, star_radius=None, star_logg=None):
-        """Injects ``realizations`` sets of planets into the prepared light curve (time in days, flux normalized)
-        and writes its windows. Returns the number of windows written."""
+    def process(self, object_id, mission, label, time, flux, star_radius=None, star_logg=None):
+        """
+        Injects ``realizations`` sets of planets into the prepared light curve (time in days, flux normalized, any
+        native cadence) and writes its windows; each realization is binned to its own random cadence. ``label``
+        names the light-curve chunk (sector, quarter, season...). Returns the number of windows written.
+        """
         config, injection = self.config, self.config.injection
-        key = self.curve_key(object_id, sector, cadence)
+        key = self.curve_key(object_id, mission, label)
         rng = np.random.default_rng([self.seed, zlib.crc32(key.encode())])
         split = split_of(object_id, config.validation_fraction)
-        cadence_days = cadence / 86400
         radius, mass, from_header = star_from_header(star_radius, star_logg, rng, injection)
         segments, planets_rows = [], []
-        if len(time) >= config.input_size // 4:
+        native = native_cadence(time) if len(time) > 1 else np.nan
+        low, high = (c / 86400 for c in config.cadence_range_seconds)
+        if len(time) >= 100 and np.isfinite(native) and native > 0:
             for realization in range(config.realizations):
-                planets, sigma = sample_planets(time, flux, cadence_days, radius, mass, rng, injection)
-                model = transit_model(time, planets, cadence_days, injection.supersample_seconds)
-                injected = flux * model
-                tags = ((1 - model) > config.tag_epsilon).astype(float)
-                filled_time, filled_flux, original = fill_long_gaps(time, injected, config.input_size,
+                cadence = native if native >= 0.99 * high else float(rng.uniform(max(low, native), high))
+                binned_time, (binned_flux,) = bin_light_curve(time, flux[None, :], native, cadence,
+                                                              config.min_bin_fill)
+                if len(binned_time) < config.input_size // 10:
+                    continue
+                planets, sigma = sample_planets(binned_time, binned_flux, cadence, radius, mass, rng, injection)
+                model = transit_model(time, planets, native, injection.supersample_seconds)
+                _, (binned_injected, binned_model) = bin_light_curve(time, np.vstack([flux * model, model]), native,
+                                                                     cadence, config.min_bin_fill)
+                keep = (binned_injected > 0) & (binned_injected < 2)
+                binned_time, binned_injected, binned_model = binned_time[keep], binned_injected[keep], \
+                    binned_model[keep]
+                tags = ((1 - binned_model) > config.tag_epsilon).astype(float)
+                filled_time, filled_flux, original = fill_long_gaps(binned_time, binned_injected, config.input_size,
                                                                     config.min_gap_days)
-                filled_model = np.zeros(len(filled_time)); filled_model[original] = model
+                filled_model = np.zeros(len(filled_time)); filled_model[original] = binned_model
                 filled_tags = np.zeros(len(filled_time)); filled_tags[original] = tags
+                cadence_s = round(cadence * 86400, 2)
                 for planet_index, planet in enumerate(planets):
                     planets_rows.append({'curve': key, 'realization': realization, 'planet': planet_index,
-                                         'object_id': object_id, 'sector': sector, 'cadence': cadence,
+                                         'object_id': object_id, 'mission': mission, 'label': label,
+                                         'native_cadence': round(native * 86400, 2), 'cadence': cadence_s,
                                          'split': split, 'sigma': sigma, 'star_radius': radius, 'star_mass': mass,
                                          'star_from_header': from_header, **planet})
-                for start, window, data_fraction in windows(filled_time, filled_flux, filled_model, filled_tags,
-                                                            config.input_size, rng):
+                eligible = [(start, window, fraction) for start, window, fraction in
+                            windows(filled_time, filled_flux, filled_model, filled_tags, config.input_size, rng)
+                            if fraction >= config.min_data_fraction]
+                positive = [item for item in eligible if item[1][3].sum() > 0]
+                negative = [item for item in eligible if item[1][3].sum() == 0 and
+                            rng.uniform() < config.keep_negative_windows]
+                order = rng.permutation(len(negative))
+                chosen = (positive + [negative[i] for i in order])[:config.max_windows_per_realization]
+                for start, window, data_fraction in chosen:
                     positives = int(window[3].sum())
-                    if data_fraction < config.min_data_fraction:
-                        continue
-                    if positives == 0 and rng.uniform() >= config.keep_negative_windows:
-                        continue
                     name = os.path.join(self.output_dir, split, f"{key}_r{realization}_w{start + config.input_size}"
                                                                 f"_model.csv")
                     os.makedirs(os.path.dirname(name), exist_ok=True)
                     np.savetxt(name, window, delimiter=',', fmt='%.9g')
-                    segments.append({'name': name, 'curve': key, 'object_id': object_id, 'sector': sector,
-                                     'cadence': cadence, 'realization': realization, 'split': split,
+                    segments.append({'name': name, 'curve': key, 'object_id': object_id, 'mission': mission,
+                                     'label': label, 'native_cadence': round(native * 86400, 2),
+                                     'cadence': cadence_s, 'realization': realization, 'split': split,
                                      'start': start, 'data_fraction': data_fraction, 'positive_cadences': positives,
                                      'planets': len(planets)})
         with open(os.path.join(self.parts_dir, f"{key}.json"), 'w') as file:
@@ -274,7 +323,8 @@ class SantoRealDataGenerator:
         summary = {'config': asdict(self.config), 'seed': self.seed, 'windows': int(len(segments)),
                    'curves': int(segments['curve'].nunique()) if len(segments) else 0,
                    'by_split': segments['split'].value_counts().to_dict() if len(segments) else {},
-                   'by_cadence': {str(k): int(v) for k, v in segments['cadence'].value_counts().items()}
+                   'by_mission': segments['mission'].value_counts().to_dict() if len(segments) else {},
+                   'cadence_quantiles_s': segments['cadence'].quantile([0, 0.1, 0.25, 0.5, 0.75, 0.9, 1]).to_dict()
                    if len(segments) else {},
                    'windows_with_tags': int((segments['positive_cadences'] > 0).sum()) if len(segments) else 0,
                    'planets': int(len(planets)), **(provenance or {})}

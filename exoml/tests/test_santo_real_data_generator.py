@@ -6,7 +6,7 @@ import pandas as pd
 
 from exoml.santo.santo_generator import SantoGenerator
 from exoml.santo.santo_real_data_generator import DatasetConfig, InjectionConfig, SantoRealDataGenerator, \
-    prepare_light_curve, sample_planets, semi_major_axis_rstar, split_of, transit_duration, transit_model
+    bin_light_curve, prepare_light_curve, sample_planets, semi_major_axis_rstar, split_of, transit_duration, transit_model
 
 CADENCE = 120 / 86400
 
@@ -64,8 +64,8 @@ def test_windows_are_readable_by_the_training_generator(tmp_path):
     config = DatasetConfig(input_size=500, realizations=2, keep_negative_windows=1.0,
                            injection=InjectionConfig(planets_probabilities=(0, 0, 1, 0), period_days=(1.0, 3.0)))
     generator = SantoRealDataGenerator(str(tmp_path), config, seed=3)
-    written = generator.process('TIC 123', 5, 120, time, flux, 1.0, 4.44)
-    assert written > 0 and generator.done('TIC 123', 5, 120)
+    written = generator.process('TIC 123', 'TESS', 's005', time, flux, 1.0, 4.44)
+    assert written > 0 and generator.done('TIC 123', 'TESS', 's005')
     summary = generator.finalize()
     segments = pd.read_csv(tmp_path / 'segments.csv')
     assert summary['windows'] == len(segments) and (segments['positive_cadences'] > 0).any()
@@ -78,7 +78,8 @@ def test_windows_are_readable_by_the_training_generator(tmp_path):
     batch = SantoGenerator(str(tmp_path), list(segments['name']), input_size=500, batch_size=len(segments))
     (fluxes, cadences), tags = batch[0]
     assert np.all((fluxes >= 0) & (fluxes < 1))
-    assert np.allclose(cadences, 120 / 3600, rtol=1e-3)
+    assert np.allclose(cadences, segments['cadence'] / 3600, rtol=1e-3)
+    assert np.all((segments['cadence'] >= 120) & (segments['cadence'] <= 1800))
     train = pd.read_csv(tmp_path / f"{segments['split'].iloc[0]}_dataset.csv")
     assert list(train['name']) == list(segments['name'])
     assert json.load(open(tmp_path / 'provenance.json'))['seed'] == 3
@@ -90,7 +91,7 @@ def test_processing_is_reproducible(tmp_path):
     names = []
     for run in ('a', 'b'):
         generator = SantoRealDataGenerator(str(tmp_path / run), config, seed=7)
-        generator.process('TIC 9', 1, 120, time, flux)
+        generator.process('TIC 9', 'TESS', 's001', time, flux)
         generator.finalize()
         segments = pd.read_csv(tmp_path / run / 'segments.csv')
         names.append([os.path.basename(n) for n in segments['name']])
@@ -99,3 +100,32 @@ def test_processing_is_reproducible(tmp_path):
             second = np.loadtxt(segments['name'].iloc[0], delimiter=',')
             assert np.array_equal(first, second)
     assert names[0] == names[1]
+
+
+def test_binning_means_and_drops_sparse_bins():
+    time = np.arange(0, 1, 60 / 86400)
+    values = np.vstack([np.ones(len(time)), time])
+    keep = (time < 0.3) | (time > 0.31)
+    t, v = bin_light_curve(time[keep], values[:, keep], 60 / 86400, 600 / 86400)
+    assert np.allclose(v[0], 1)
+    steps = np.round(np.diff(t) / (600 / 86400), 6)
+    assert np.all(steps == np.round(steps)) and np.any(steps > 1)
+    assert np.all(np.abs(v[1] - t) < 300 / 86400)
+    t_same, v_same = bin_light_curve(time, values, 60 / 86400, 60.3 / 86400)
+    assert t_same is time
+
+
+def test_cadences_cover_the_range_from_a_fast_curve(tmp_path):
+    time = 1000 + np.arange(0, 20, 20 / 86400)
+    flux = 1 + np.random.default_rng(2).normal(0, 2e-3, len(time))
+    config = DatasetConfig(input_size=500, realizations=6, keep_negative_windows=1.0)
+    generator = SantoRealDataGenerator(str(tmp_path), config, seed=1)
+    generator.process('NGTSJ0001', 'NGTS', 'dr2', time, flux)
+    generator.finalize()
+    segments = pd.read_csv(tmp_path / 'segments.csv')
+    cadences = segments.groupby('realization')['cadence'].first()
+    assert len(cadences) >= 4 and cadences.min() >= 60 and cadences.max() <= 1800 and cadences.nunique() == len(cadences)
+    for _, row in segments.groupby('realization').first().iterrows():
+        window = np.loadtxt(row['name'], delimiter=',')
+        real = window[1] != 0
+        assert abs(np.median(window[0][real][1:]) * 86400 / row['cadence'] - 1) < 0.01
