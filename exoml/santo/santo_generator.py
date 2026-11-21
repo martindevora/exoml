@@ -102,3 +102,44 @@ class SantoGenerator(Sequence):
 
     def steps_per_epoch(self):
         return self.steps_count
+
+
+class SantoArrayGenerator(Sequence):
+    """
+    Batches of a packed SANTO set (``<split>_flux.npy``, ``<split>_tags.npy``, ``<split>_cadence.npy``, written by
+    ``santo_real_data_generator``), held in memory: no disk reads during training. Returns the same inputs as
+    ``SantoGenerator``: ([flux / 2, cadence in hours], tags). Indices are reshuffled at every epoch end when
+    ``shuffle``; the last incomplete batch is dropped, as in ``SantoGenerator``.
+    """
+
+    def __init__(self, dataset_dir, split, batch_size=500, shuffle=True, seed=0, in_memory=True, limit=None):
+        super().__init__()
+        mode = None if in_memory else 'r'
+        self.flux = np.load(f"{dataset_dir}/{split}_flux.npy", mmap_mode=mode)
+        self.tags = np.load(f"{dataset_dir}/{split}_tags.npy", mmap_mode=mode)
+        self.cadence = np.load(f"{dataset_dir}/{split}_cadence.npy", mmap_mode=mode)
+        self.size = len(self.flux) if limit is None else min(limit, len(self.flux))
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.rng = np.random.default_rng(seed)
+        self.indexes = self.rng.permutation(self.size) if shuffle else np.arange(self.size)
+        self.input_size = self.flux.shape[1]
+        self.steps_count = self.size // batch_size
+
+    def __len__(self):
+        return self.steps_count
+
+    def __getitem__(self, index):
+        rows = np.sort(self.indexes[index * self.batch_size:(index + 1) * self.batch_size])
+        flux = np.asarray(self.flux[rows], dtype=np.float32) / 2
+        return [flux, np.asarray(self.cadence[rows], dtype=np.float32)], np.asarray(self.tags[rows], dtype=np.float32)
+
+    def on_epoch_end(self):
+        if self.shuffle:
+            self.indexes = self.rng.permutation(self.size)
+
+    def class_weights(self):
+        return {0: 1, 1: 1}
+
+    def steps_per_epoch(self):
+        return self.steps_count

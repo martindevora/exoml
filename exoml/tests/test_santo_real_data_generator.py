@@ -4,7 +4,7 @@ import os
 import numpy as np
 import pandas as pd
 
-from exoml.santo.santo_generator import SantoGenerator
+from exoml.santo.santo_generator import SantoArrayGenerator, SantoGenerator
 from exoml.santo.santo_real_data_generator import DatasetConfig, InjectionConfig, SantoRealDataGenerator, \
     bin_light_curve, prepare_light_curve, sample_planets, semi_major_axis_rstar, split_of, transit_duration, transit_model
 
@@ -61,7 +61,7 @@ def test_model_depth_and_tags():
 
 def test_windows_are_readable_by_the_training_generator(tmp_path):
     time, flux = _light_curve(days=10, gap=(5.0, 5.5))
-    config = DatasetConfig(input_size=500, realizations=2, keep_negative_windows=1.0,
+    config = DatasetConfig(input_size=500, realizations=2, keep_negative_windows=1.0, write_csv=True,
                            injection=InjectionConfig(planets_probabilities=(0, 0, 1, 0), period_days=(1.0, 3.0)))
     generator = SantoRealDataGenerator(str(tmp_path), config, seed=3)
     written = generator.process('TIC 123', 'TESS', 's005', time, flux, 1.0, 4.44)
@@ -87,7 +87,7 @@ def test_windows_are_readable_by_the_training_generator(tmp_path):
 
 def test_processing_is_reproducible(tmp_path):
     time, flux = _light_curve(days=6, gap=(3.0, 3.3))
-    config = DatasetConfig(input_size=500, realizations=1, keep_negative_windows=1.0)
+    config = DatasetConfig(input_size=500, realizations=1, keep_negative_windows=1.0, write_csv=True)
     names = []
     for run in ('a', 'b'):
         generator = SantoRealDataGenerator(str(tmp_path / run), config, seed=7)
@@ -118,7 +118,7 @@ def test_binning_means_and_drops_sparse_bins():
 def test_cadences_cover_the_range_from_a_fast_curve(tmp_path):
     time = 1000 + np.arange(0, 20, 20 / 86400)
     flux = 1 + np.random.default_rng(2).normal(0, 2e-3, len(time))
-    config = DatasetConfig(input_size=500, realizations=6, keep_negative_windows=1.0)
+    config = DatasetConfig(input_size=500, realizations=6, keep_negative_windows=1.0, write_csv=True)
     generator = SantoRealDataGenerator(str(tmp_path), config, seed=1)
     generator.process('NGTSJ0001', 'NGTS', 'dr2', time, flux)
     generator.finalize()
@@ -129,3 +129,29 @@ def test_cadences_cover_the_range_from_a_fast_curve(tmp_path):
         window = np.loadtxt(row['name'], delimiter=',')
         real = window[1] != 0
         assert abs(np.median(window[0][real][1:]) * 86400 / row['cadence'] - 1) < 0.01
+
+
+def test_packed_arrays_match_the_csv_windows_and_feed_training(tmp_path):
+    time, flux = _light_curve(days=10, gap=(5.0, 5.5))
+    config = DatasetConfig(input_size=500, realizations=2, keep_negative_windows=1.0, write_csv=True,
+                           injection=InjectionConfig(planets_probabilities=(0, 1, 0, 0), period_days=(1.0, 3.0)))
+    generator = SantoRealDataGenerator(str(tmp_path), config, seed=5)
+    for star in ('TIC 1', 'TIC 2', 'TIC 3', 'TIC 4', 'TIC 5'):
+        generator.process(star, 'TESS', 's001', time, flux)
+    generator.finalize()
+    segments = pd.read_csv(tmp_path / 'segments.csv')
+    for split, rows in segments.groupby('split'):
+        fluxes = np.load(tmp_path / f"{split}_flux.npy")
+        tags = np.load(tmp_path / f"{split}_tags.npy")
+        assert fluxes.dtype == np.float32 and tags.dtype == np.uint8 and len(fluxes) == len(rows)
+        csv_batch = SantoGenerator(str(tmp_path), list(rows.sort_values('index')['name']), input_size=500,
+                                   batch_size=len(rows))
+        (csv_flux, csv_cadence), csv_tags = csv_batch[0]
+        array_batch = SantoArrayGenerator(str(tmp_path), split, batch_size=len(rows), shuffle=False)
+        (array_flux, array_cadence), array_tags = array_batch[0]
+        assert np.allclose(csv_flux, array_flux, rtol=1e-6, atol=1e-7)
+        assert np.allclose(csv_cadence, array_cadence, rtol=1e-6)
+        assert np.array_equal(csv_tags, array_tags)
+    shuffled = SantoArrayGenerator(str(tmp_path), 'train', batch_size=4, shuffle=True)
+    first = shuffled.indexes.copy(); shuffled.on_epoch_end()
+    assert len(shuffled) == (segments['split'] == 'train').sum() // 4 and not np.array_equal(first, shuffled.indexes)

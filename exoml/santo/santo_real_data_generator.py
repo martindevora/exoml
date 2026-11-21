@@ -11,13 +11,17 @@ Each realization draws a cadence uniformly in ``cadence_range`` (60-1800 s by de
 the light curve is injected at its native cadence and then binned to that cadence on a regular grid (empty or
 partially filled bins dropped), as an observation with that exposure would be. The binned curve is prepared exactly
 as for the SANTO searches (flux over its median, finite values, no detrending), gap-filled as in the predictions
-(``fill_long_gaps``) and cut into windows of ``input_size`` cadences written in the format read by
-``SantoGenerator``: one csv per window with four rows
+(``fill_long_gaps``) and cut into windows of ``input_size`` cadences packed in binary arrays per split,
+read into memory by ``SantoArrayGenerator`` (no per-window disk reads during training):
 
-    0. cadence row: time difference to the previous cadence (0 at padding, as in the predictions),
-    1. flux (0 at gaps and padding),
-    2. injected transit model (0 at gaps and padding),
-    3. tags: 1 where the injected model is below 1 - ``tag_epsilon``, else 0.
+    ``<split>_flux.npy``     float32 (windows, input_size): flux, 0 at gaps and padding,
+    ``<split>_tags.npy``     uint8 (windows, input_size): 1 where the injected model is below 1 - ``tag_epsilon``,
+    ``<split>_cadence.npy``  float32 (windows,): cadence in hours as SANTO takes it (median positive time step,
+                             capped below 1),
+
+row ``i`` of the arrays being the row of ``segments.csv`` with that split and ``index`` i. With ``write_csv`` every
+window is also written as the csv of the synthetic set read by ``SantoGenerator`` (rows: time step, flux, injected
+model, tags).
 
 The train / validation split is made by star, so that windows of the same star never fall in both.
 """
@@ -65,6 +69,7 @@ class DatasetConfig:
     cadence_range_seconds: tuple = (60.0, 1800.0)  # uniform; binned from the native cadence
     min_bin_fill: float = 0.5                      # bins with fewer native cadences than this fraction are dropped
     max_windows_per_realization: int = 12          # windows with tags first, then random windows without tags
+    write_csv: bool = False                        # also one csv per window (format of the synthetic set)
     validation_fraction: float = 0.1
     realizations: int = 2                          # injection realizations per light curve
     injection: InjectionConfig = field(default_factory=InjectionConfig)
@@ -215,6 +220,13 @@ def windows(time, flux, model, tags, input_size, rng):
         start += input_size
 
 
+def santo_cadence_hours(cadence_row, zero_epsilon=1e-7):
+    """Cadence input of SANTO for a window, as in ``SantoGenerator`` / ``SantoPredictGenerator``."""
+    positive = cadence_row[cadence_row > 0]
+    hours = float(np.median(positive) * 24) if len(positive) else 0.0
+    return min(hours, 1 - zero_epsilon)
+
+
 def split_of(object_id, validation_fraction):
     return 'validation' if zlib.crc32(str(object_id).encode()) % 1000 < validation_fraction * 1000 else 'train'
 
@@ -255,6 +267,7 @@ class SantoRealDataGenerator:
         split = split_of(object_id, config.validation_fraction)
         radius, mass, from_header = star_from_header(star_radius, star_logg, rng, injection)
         segments, planets_rows = [], []
+        fluxes, tag_rows, cadence_hours = [], [], []
         native = native_cadence(time) if len(time) > 1 else np.nan
         low, high = (c / 86400 for c in config.cadence_range_seconds)
         if len(time) >= 100 and np.isfinite(native) and native > 0:
@@ -293,33 +306,65 @@ class SantoRealDataGenerator:
                 chosen = (positive + [negative[i] for i in order])[:config.max_windows_per_realization]
                 for start, window, data_fraction in chosen:
                     positives = int(window[3].sum())
-                    name = os.path.join(self.output_dir, split, f"{key}_r{realization}_w{start + config.input_size}"
-                                                                f"_model.csv")
-                    os.makedirs(os.path.dirname(name), exist_ok=True)
-                    np.savetxt(name, window, delimiter=',', fmt='%.9g')
+                    name = ''
+                    if config.write_csv:
+                        name = os.path.join(self.output_dir, split, f"{key}_r{realization}_w"
+                                                                    f"{start + config.input_size}_model.csv")
+                        os.makedirs(os.path.dirname(name), exist_ok=True)
+                        np.savetxt(name, window, delimiter=',', fmt='%.9g')
+                    fluxes.append(window[1].astype(np.float32))
+                    tag_rows.append(window[3].astype(np.uint8))
+                    cadence_hours.append(santo_cadence_hours(window[0]))
                     segments.append({'name': name, 'curve': key, 'object_id': object_id, 'mission': mission,
                                      'label': label, 'native_cadence': round(native * 86400, 2),
                                      'cadence': cadence_s, 'realization': realization, 'split': split,
                                      'start': start, 'data_fraction': data_fraction, 'positive_cadences': positives,
                                      'planets': len(planets)})
-        with open(os.path.join(self.parts_dir, f"{key}.json"), 'w') as file:
+        shape = (0, config.input_size)
+        np.savez(os.path.join(self.parts_dir, f"{key}.npz"),
+                 flux=np.array(fluxes, dtype=np.float32).reshape(-1, config.input_size) if fluxes else np.zeros(shape, np.float32),
+                 tags=np.array(tag_rows, dtype=np.uint8).reshape(-1, config.input_size) if tag_rows else np.zeros(shape, np.uint8),
+                 cadence=np.array(cadence_hours, dtype=np.float32))
+        with open(os.path.join(self.parts_dir, f"{key}.json"), 'w') as file:   # written last: marks the curve done
             json.dump({'segments': segments, 'planets': planets_rows}, file)
         return len(segments)
 
     def finalize(self, provenance=None):
-        segments, planets = [], []
+        """Gathers the per-curve parts into the split arrays, ``segments.csv`` and ``planets.csv``."""
+        from numpy.lib.format import open_memmap
+        segments, planets, parts = [], [], []
         for name in sorted(os.listdir(self.parts_dir)):
-            if name.endswith('.json'):
+            if name.endswith('.json') and os.path.exists(os.path.join(self.parts_dir, name[:-5] + '.npz')):
                 part = json.load(open(os.path.join(self.parts_dir, name)))
                 segments += part['segments']
                 planets += part['planets']
+                parts.append((name[:-5], [row['split'] for row in part['segments']]))
         segments, planets = pd.DataFrame(segments), pd.DataFrame(planets)
+        size = self.config.input_size
+        for split in ('train', 'validation'):
+            count = int((segments['split'] == split).sum()) if len(segments) else 0
+            arrays = {'flux': open_memmap(os.path.join(self.output_dir, f"{split}_flux.npy"), 'w+', np.float32, (count, size)),
+                      'tags': open_memmap(os.path.join(self.output_dir, f"{split}_tags.npy"), 'w+', np.uint8, (count, size)),
+                      'cadence': open_memmap(os.path.join(self.output_dir, f"{split}_cadence.npy"), 'w+', np.float32, (count,))}
+            row = 0
+            for key, splits in parts:
+                rows = np.array([s == split for s in splits], bool)
+                if not rows.any():
+                    continue
+                with np.load(os.path.join(self.parts_dir, f"{key}.npz")) as part:
+                    for array_name, array in arrays.items():
+                        array[row:row + rows.sum()] = part[array_name][rows]
+                row += int(rows.sum())
+            for array in arrays.values():
+                array.flush()
+            if len(segments):
+                segments.loc[segments['split'] == split, 'index'] = np.arange(count)
+            names = segments.loc[segments['split'] == split, ['name']] if len(segments) else pd.DataFrame(columns=['name'])
+            names.to_csv(os.path.join(self.output_dir, f"{split}_dataset.csv"))
+        if len(segments):
+            segments['index'] = segments['index'].astype(int)
         segments.to_csv(os.path.join(self.output_dir, 'segments.csv'), index=False)
         planets.to_csv(os.path.join(self.output_dir, 'planets.csv'), index=False)
-        for split in ('train', 'validation'):
-            names = segments.loc[segments['split'] == split, ['name']] if len(segments) else pd.DataFrame(
-                columns=['name'])
-            names.to_csv(os.path.join(self.output_dir, f"{split}_dataset.csv"))
         summary = {'config': asdict(self.config), 'seed': self.seed, 'windows': int(len(segments)),
                    'curves': int(segments['curve'].nunique()) if len(segments) else 0,
                    'by_split': segments['split'].value_counts().to_dict() if len(segments) else {},

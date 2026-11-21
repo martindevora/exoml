@@ -195,13 +195,21 @@ class SANTO(WithLogging):
         model_path = output_dir + self._get_model_dir()
         if not os.path.exists(model_path):
             os.mkdir(model_path)
-        train_df = pd.read_csv(model_path + '/train_dataset.csv')
-        train_filenames = train_df.loc[:, 'name'].tolist()
-        validation_df = pd.read_csv(model_path + '/validation_dataset.csv')
-        validation_filenames = validation_df.loc[:, 'name'].tolist()
-        training_batch_generator = self.instance_generator(train_filenames, lcs_dir, hyperparams.batch_size,
-                                                           input_dim, None, hyperparams.zero_epsilon,
-                                                           shuffle=False, step_indexes=step_indexes, from_arrays=False)
+        packed = os.path.exists(os.path.join(lcs_dir, 'train_flux.npy'))
+        if packed:
+            # packed set of santo_real_data_generator: in-memory batches, star-level split already made
+            from exoml.santo.santo_generator import SantoArrayGenerator
+            training_batch_generator = SantoArrayGenerator(lcs_dir, 'train', hyperparams.batch_size, shuffle=True,
+                                                           limit=hyperparams.training_set_limit)
+        else:
+            train_df = pd.read_csv(model_path + '/train_dataset.csv')
+            train_filenames = train_df.loc[:, 'name'].tolist()
+            validation_df = pd.read_csv(model_path + '/validation_dataset.csv')
+            validation_filenames = validation_df.loc[:, 'name'].tolist()
+            training_batch_generator = self.instance_generator(train_filenames, lcs_dir, hyperparams.batch_size,
+                                                               input_dim, None, hyperparams.zero_epsilon,
+                                                               shuffle=False, step_indexes=step_indexes,
+                                                               from_arrays=False)
         steps_per_epoch = training_batch_generator.steps_per_epoch()
         optimizer: keras.optimizers.Optimizer = self.build_optimizer(hyperparams, steps_per_epoch)
         loss, accuracy = self.instance_loss_accuracy(hyperparams)
@@ -214,10 +222,14 @@ class SANTO(WithLogging):
                 ") (self.input_size," + str(input_dim) +
                 ") (zero_epsilon," + str(hyperparams.zero_epsilon) +
                 ")")
-            validation_batch_generator = self.instance_generator(validation_filenames, lcs_dir, hyperparams.batch_size,
-                                                                 input_dim, None, hyperparams.zero_epsilon,
-                                                                 shuffle=False, step_indexes=step_indexes,
-                                                                 from_arrays=False)
+            if packed:
+                validation_batch_generator = SantoArrayGenerator(lcs_dir, 'validation', hyperparams.batch_size,
+                                                                 shuffle=False)
+            else:
+                validation_batch_generator = self.instance_generator(validation_filenames, lcs_dir,
+                                                                     hyperparams.batch_size, input_dim, None,
+                                                                     hyperparams.zero_epsilon, shuffle=False,
+                                                                     step_indexes=step_indexes, from_arrays=False)
             for callback in hyperparams.callbacks:
                 if issubclass(callback.__class__, ModelDirDataAwareCallback):
                     callback.set_model_dir(model_path)
