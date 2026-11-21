@@ -70,7 +70,12 @@ def main():
     santo.load_model(args.model)
     model = santo.model
     if args.from_scratch:
-        model = keras.models.clone_model(model)
+        # fresh weights drawn from each layer's own initializers (clone_model cannot rebuild the custom layers)
+        for layer in model.layers:
+            for attribute, initializer in (('kernel', 'kernel_initializer'), ('bias', 'bias_initializer')):
+                if hasattr(layer, attribute) and hasattr(layer, initializer) and getattr(layer, attribute) is not None:
+                    variable = getattr(layer, attribute)
+                    variable.assign(getattr(layer, initializer)(variable.shape, variable.dtype))
     baseline = validation_summary(model, args, 'start')
     train = SantoArrayGenerator(args.dataset_dir, 'train', args.batch_size, shuffle=True, seed=args.seed,
                                 limit=args.training_limit)
