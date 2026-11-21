@@ -58,6 +58,8 @@ def main():
     parser.add_argument('--seed', type=int, default=20261121)
     parser.add_argument('--training-limit', type=int, default=None, help='windows (smoke tests)')
     parser.add_argument('--evaluation-limit', type=int, default=None, help='validation windows (smoke tests)')
+    parser.add_argument('--from-scratch', action='store_true',
+                        help='same architecture as --model with fresh random weights (baseline for the fine-tuning)')
     args = parser.parse_args()
     os.makedirs(args.output_dir, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)-8s %(message)s',
@@ -67,6 +69,8 @@ def main():
     santo = SANTO()
     santo.load_model(args.model)
     model = santo.model
+    if args.from_scratch:
+        model = keras.models.clone_model(model)
     baseline = validation_summary(model, args, 'start')
     train = SantoArrayGenerator(args.dataset_dir, 'train', args.batch_size, shuffle=True, seed=args.seed,
                                 limit=args.training_limit)
