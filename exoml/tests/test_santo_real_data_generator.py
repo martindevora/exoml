@@ -1,0 +1,101 @@
+import json
+import os
+
+import numpy as np
+import pandas as pd
+
+from exoml.santo.santo_generator import SantoGenerator
+from exoml.santo.santo_real_data_generator import DatasetConfig, InjectionConfig, SantoRealDataGenerator, \
+    prepare_light_curve, sample_planets, semi_major_axis_rstar, split_of, transit_duration, transit_model
+
+CADENCE = 120 / 86400
+
+
+def _light_curve(days=27.0, gap=(13.0, 14.0), sigma=1e-3, seed=1):
+    rng = np.random.default_rng(seed)
+    time = 1000 + np.arange(0, days, CADENCE)
+    time = time[(time < 1000 + gap[0]) | (time > 1000 + gap[1])]
+    return time, 1 + rng.normal(0, sigma, len(time))
+
+
+def test_prepare_normalizes_and_drops_invalid():
+    time = np.array([3.0, 1.0, 2.0, np.nan, 4.0, 5.0])
+    flux = np.array([200.0, 100.0, 100.0, 100.0, np.nan, 500.0])
+    t, f = prepare_light_curve(time, flux)
+    assert np.all(np.diff(t) > 0)
+    assert np.all((f > 0) & (f < 2))
+    assert list(t) == [1.0, 2.0, 3.0]
+
+
+def test_duration_of_a_solar_twin_at_one_year():
+    a = semi_major_axis_rstar(365.25, 1.0, 1.0)
+    assert 210 < a < 220
+    assert abs(transit_duration(365.25, a, 0.01, 0.0) * 24 - 13.1) < 0.3
+
+
+def test_planets_have_a_transit_in_the_data_and_the_target_snr():
+    time, flux = _light_curve()
+    rng = np.random.default_rng(0)
+    config = InjectionConfig(planets_probabilities=(0, 1, 0, 0))
+    for _ in range(20):
+        planets, sigma = sample_planets(time, flux, CADENCE, 1.0, 1.0, rng, config)
+        assert len(planets) == 1
+        planet = planets[0]
+        assert time[0] <= planet['t0'] <= time[-1]
+        assert planet['radius_ratio'] <= config.max_radius_ratio
+        n_in = planet['duration_h'] / 24 / CADENCE
+        snr = planet['radius_ratio'] ** 2 * config.limb_darkening_factor / sigma * np.sqrt(n_in)
+        assert abs(snr / planet['snr_target'] - 1) < 0.05
+
+
+def test_model_depth_and_tags():
+    time, _ = _light_curve()
+    planet = {'period': 300.0, 't0': 1005.0, 'radius_ratio': 0.1, 'a_rstar': semi_major_axis_rstar(300.0, 1, 1),
+              'impact': 0.0, 'inclination': 90.0, 'duration_h': 0.0, 'u1': 0.0, 'u2': 0.0}
+    planet['duration_h'] = transit_duration(300.0, planet['a_rstar'], 0.1, 0.0) * 24
+    model = transit_model(time, [planet], CADENCE)
+    assert abs(model.min() - 0.99) < 1e-4
+    in_transit = (1 - model) > 1e-7
+    assert abs(in_transit.sum() * CADENCE * 24 - planet['duration_h']) < 0.2
+
+
+def test_windows_are_readable_by_the_training_generator(tmp_path):
+    time, flux = _light_curve(days=10, gap=(5.0, 5.5))
+    config = DatasetConfig(input_size=500, realizations=2, keep_negative_windows=1.0,
+                           injection=InjectionConfig(planets_probabilities=(0, 0, 1, 0), period_days=(1.0, 3.0)))
+    generator = SantoRealDataGenerator(str(tmp_path), config, seed=3)
+    written = generator.process('TIC 123', 5, 120, time, flux, 1.0, 4.44)
+    assert written > 0 and generator.done('TIC 123', 5, 120)
+    summary = generator.finalize()
+    segments = pd.read_csv(tmp_path / 'segments.csv')
+    assert summary['windows'] == len(segments) and (segments['positive_cadences'] > 0).any()
+    assert set(segments['split']) == {split_of('TIC 123', 0.1)}
+    window = np.loadtxt(segments['name'].iloc[0], delimiter=',')
+    assert window.shape == (4, 500)
+    real = window[1] != 0
+    assert np.all(window[3][~real] == 0) and np.all(window[2][~real] == 0)
+    assert np.all(window[3][real] == ((1 - window[2][real]) > 1e-7))
+    batch = SantoGenerator(str(tmp_path), list(segments['name']), input_size=500, batch_size=len(segments))
+    (fluxes, cadences), tags = batch[0]
+    assert np.all((fluxes >= 0) & (fluxes < 1))
+    assert np.allclose(cadences, 120 / 3600, rtol=1e-3)
+    train = pd.read_csv(tmp_path / f"{segments['split'].iloc[0]}_dataset.csv")
+    assert list(train['name']) == list(segments['name'])
+    assert json.load(open(tmp_path / 'provenance.json'))['seed'] == 3
+
+
+def test_processing_is_reproducible(tmp_path):
+    time, flux = _light_curve(days=6, gap=(3.0, 3.3))
+    config = DatasetConfig(input_size=500, realizations=1, keep_negative_windows=1.0)
+    names = []
+    for run in ('a', 'b'):
+        generator = SantoRealDataGenerator(str(tmp_path / run), config, seed=7)
+        generator.process('TIC 9', 1, 120, time, flux)
+        generator.finalize()
+        segments = pd.read_csv(tmp_path / run / 'segments.csv')
+        names.append([os.path.basename(n) for n in segments['name']])
+        if run == 'b':
+            first = np.loadtxt(tmp_path / 'a' / segments['split'].iloc[0] / names[0][0], delimiter=',')
+            second = np.loadtxt(segments['name'].iloc[0], delimiter=',')
+            assert np.array_equal(first, second)
+    assert names[0] == names[1]
