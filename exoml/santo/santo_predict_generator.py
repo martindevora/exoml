@@ -216,6 +216,10 @@ class SantoPredictGenerator(Sequence):
         row_end = int(batch_info["row_end"])
         half_window = self.input_size // 2
         rows = row_end - row_start
+        if not self.smooth:
+            train_fluxes, cadences = self._windows_vectorized(file, file["centers"][row_start:row_end])
+            self.assert_in_range(file["filename"], train_fluxes)
+            return (train_fluxes, cadences), np.full((rows, self.input_size), 1.0)
         train_fluxes = np.full((rows, self.input_size), 0.0)
         cadences = np.full((rows), 0.0)
         for item_index, row in enumerate(file["centers"][row_start:row_end]):
@@ -239,6 +243,29 @@ class SantoPredictGenerator(Sequence):
                 raise e
         self.assert_in_range(file["filename"], train_fluxes)
         return (train_fluxes, cadences), np.full((rows, self.input_size), 1.0)
+
+    def _windows_vectorized(self, file, centers):
+        """
+        The windows centered at ``centers`` built at once (same values as the per-window loop of ``__getitem__``):
+        flux / 2 with zero padding, and the cadence (hours) as the median of the positive time steps, capped below 1.
+        """
+        half_window = self.input_size // 2
+        if "padded" not in file:
+            right = self.input_size - half_window
+            file["padded"] = (np.pad(np.asarray(file["flux"], dtype=float), (half_window, right)),
+                              np.pad(np.asarray(file["time"], dtype=float), (half_window, right)))
+        flux, time = file["padded"]
+        index = np.asarray(centers)[:, None] + np.arange(self.input_size)[None, :]
+        fluxes = flux[index] / 2
+        times = time[index]
+        steps = np.zeros_like(times)
+        steps[:, 1:] = np.where(times[:, 1:] != 0, np.minimum(times[:, 1:] - times[:, :-1], 1 - self.zero_epsilon),
+                                times[:, 1:])
+        positive = np.where(steps > 0, steps, np.nan)
+        with np.errstate(all='ignore'):
+            cadences = np.nanmedian(positive, axis=1) * 24
+        cadences = np.where(cadences >= 1, 1 - self.zero_epsilon, cadences)
+        return fluxes, cadences
 
     def assert_in_range(self, object_id, array, values_range=(0, 1)):
         if np.isnan(array).any():

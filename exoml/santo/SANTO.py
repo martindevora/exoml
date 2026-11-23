@@ -401,7 +401,11 @@ class SANTO(WithLogging):
             (fluxes, cadences), _ = generator[batch_index]
             batch_info = generator.generator_info_df.iloc[batch_index]
             file_number = int(batch_info["file_number"])
-            window_predictions = np.asarray(self.model.predict_on_batch([fluxes, cadences]))
+            rows = len(fluxes)
+            if rows < generator.batch_size:   # a fixed batch shape: each new shape retraces the model (seconds)
+                fluxes = np.pad(fluxes, [(0, generator.batch_size - rows), (0, 0)])
+                cadences = np.pad(cadences, (0, generator.batch_size - rows))
+            window_predictions = np.asarray(self.model.predict_on_batch([fluxes, cadences]))[:rows]
             centers = generator.files[file_number]["centers"][int(batch_info["row_start"]):int(batch_info["row_end"])]
             self.accumulate_window_predictions(window_predictions, centers, half_window,
                                                weights, scores[file_number], weight_sums[file_number])

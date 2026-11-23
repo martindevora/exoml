@@ -187,3 +187,27 @@ def test_strided_windows_cover_every_cadence_and_match_a_constant_model(tmp_path
         windows += len(fluxes)
     assert windows == len(centers) and np.all(weight_sums > 0)
     np.testing.assert_allclose(scores / weight_sums, 0.3)
+
+
+def test_vectorized_windows_match_the_loop(tmp_path):
+    import pandas as pd
+    from exoml.santo.santo_predict_generator import SantoPredictGenerator
+    rng = np.random.default_rng(3)
+    time = np.sort(rng.uniform(0, 3, 900))
+    time = np.concatenate([time, 4 + np.arange(300) * CADENCE])
+    flux = 1 + rng.normal(0, 1e-3, len(time))
+    pd.DataFrame({'time': time, 'flux': flux, 'tags': 0}).to_csv(tmp_path / 'a.csv')
+    fast = SantoPredictGenerator(str(tmp_path), ['a.csv'], input_size=64, step_size=3, batch_size=50)
+    slow = SantoPredictGenerator(str(tmp_path), ['a.csv'], input_size=64, step_size=3, batch_size=50)
+    slow.smooth = True   # forces the per-window loop; the smoothing itself is skipped below
+    import exoml.santo.santo_predict_generator as module
+    original = module.savgol_filter
+    module.savgol_filter = lambda data, *args: data
+    try:
+        for index in range(len(fast)):
+            (f_fluxes, f_cadences), _ = fast[index]
+            (s_fluxes, s_cadences), _ = slow[index]
+            np.testing.assert_allclose(f_fluxes, s_fluxes)
+            np.testing.assert_allclose(f_cadences, s_cadences)
+    finally:
+        module.savgol_filter = original
