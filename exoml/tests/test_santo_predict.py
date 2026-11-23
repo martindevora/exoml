@@ -162,3 +162,28 @@ def test_predict_windows_see_zeros_inside_gaps_only_when_filling(tmp_path):
     last_before_gap = filled.files[0]['original_indexes'][29]
     assert np.all(filled_fluxes[last_before_gap][input_size // 2 + 1:] == 0)
     assert np.all(legacy_fluxes[29][input_size // 2:] == 0.5)
+
+
+def test_strided_windows_cover_every_cadence_and_match_a_constant_model(tmp_path):
+    from exoml.santo.santo_predict_generator import SantoPredictGenerator
+    n = 503
+    time = np.arange(n) * CADENCE
+    import pandas as pd
+    pd.DataFrame({'time': time, 'flux': np.ones(n), 'tags': np.zeros(n)}).to_csv(tmp_path / 'a.csv')
+    generator = SantoPredictGenerator(str(tmp_path), ['a.csv'], input_size=40, step_size=7, batch_size=16)
+    centers = generator.files[0]['centers']
+    assert centers[0] == 0 and centers[-1] == len(generator.files[0]['time']) - 1 and np.all(np.diff(centers) <= 7)
+    scores = np.zeros(len(generator.files[0]['time']))
+    weight_sums = np.zeros(len(scores))
+    weights = SANTO.window_weights(40)
+    windows = 0
+    for index in range(len(generator)):
+        (fluxes, _), _ = generator[index]
+        info = generator.generator_info_df.iloc[index]
+        batch_centers = centers[int(info['row_start']):int(info['row_end'])]
+        assert len(batch_centers) == len(fluxes)
+        SANTO.accumulate_window_predictions(np.full((len(fluxes), 40), 0.3), batch_centers, 20, weights, scores,
+                                            weight_sums)
+        windows += len(fluxes)
+    assert windows == len(centers) and np.all(weight_sums > 0)
+    np.testing.assert_allclose(scores / weight_sums, 0.3)

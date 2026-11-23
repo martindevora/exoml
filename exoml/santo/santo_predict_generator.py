@@ -121,11 +121,12 @@ def fill_long_gaps(time, flux, input_size, min_gap_days=0.25, gap_value=0.0):
 
 class SantoPredictGenerator(Sequence):
     """
-    Generates one input window per cadence of each light curve.
+    Generates input windows of each light curve, centered every ``step_size`` cadences.
 
-    The row ``j`` of a file is the window of ``input_size`` cadences centered at cadence
-    ``j`` of the (gap-filled) light curve, with zero padding at the file edges. Batches
-    never mix files and every cadence gets its own row.
+    The window centered at cadence ``j`` of the (gap-filled) light curve has ``input_size`` cadences, with zero
+    padding at the file edges. With ``step_size=1`` (default) every cadence gets its own window; with a larger step
+    the centers are ``0, step, 2 step, ...`` plus the last cadence, and every cadence is still covered by
+    ``input_size / step_size`` windows. Batches never mix files.
     """
 
     def __init__(
@@ -177,14 +178,18 @@ class SantoPredictGenerator(Sequence):
         data_rows = []
         for file_number, file in enumerate(self.files):
             rows = len(file["time"])
-            file_batch_starts = np.arange(0, rows, self.batch_size)
+            centers = np.arange(0, rows, self.step_size)
+            if rows > 0 and centers[-1] != rows - 1:
+                centers = np.append(centers, rows - 1)
+            file["centers"] = centers
+            file_batch_starts = np.arange(0, len(centers), self.batch_size)
             logging.info(f"Doing file {file_number} with {len(file_batch_starts)} batches")
             for row_start in file_batch_starts:
                 data_rows.append({
                     "filename": file["filename"],
                     "file_number": file_number,
                     "row_start": row_start,
-                    "row_end": min(row_start + self.batch_size, rows),
+                    "row_end": min(row_start + self.batch_size, len(centers)),
                     "batch_index": len(data_rows)
                 })
         generator_info_df = pd.DataFrame(data_rows) if data_rows else pd.DataFrame(
@@ -213,7 +218,7 @@ class SantoPredictGenerator(Sequence):
         rows = row_end - row_start
         train_fluxes = np.full((rows, self.input_size), 0.0)
         cadences = np.full((rows), 0.0)
-        for item_index, row in enumerate(np.arange(row_start, row_end)):
+        for item_index, row in enumerate(file["centers"][row_start:row_end]):
             try:
                 flux_data = self._window(file["time"], file["flux"], row - half_window)
                 flux_data[1][1:] = np.where(

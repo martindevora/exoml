@@ -123,7 +123,8 @@ def predict_stage(args):
             predictions, _, target_stats_df = santo.predict(args.lcs_dir, [target_file], args.model,
                                                             batch_size=args.batch_size, plot=args.plot,
                                                             tagged_data=True, threshold=args.threshold,
-                                                            fill_gaps=args.fill_gaps, min_gap_days=args.min_gap_days)
+                                                            fill_gaps=args.fill_gaps, min_gap_days=args.min_gap_days,
+                                                            step_size=args.step_size)
             np.save(f"{scores_dir}/{target_file}.npy", predictions[target_file].astype(np.float32))
             stats_df = pd.concat([stats_df, target_stats_df], ignore_index=True) if len(stats_df) > 0 \
                 else target_stats_df
@@ -569,6 +570,8 @@ def main():
     parser.add_argument('--no-fill-gaps', dest='fill_gaps', action='store_false',
                         help="Do not zero-fill the long gaps (exoml <= 1.4.0 behaviour).")
     parser.add_argument('--min-gap-days', type=float, default=0.25)
+    parser.add_argument('--step-size', type=int, default=1,
+                        help="Predict stage: cadences between window centers (1: every cadence).")
     parser.add_argument('--toi-tolerance-days', type=float, default=0.1)
     parser.add_argument('--half-window-factor', type=float, default=3)
     parser.add_argument('--keep-unmeasured', action='store_true',

@@ -269,7 +269,7 @@ class SANTO(WithLogging):
     def predict(self, lcs_dir: str, target_files: list, model_dir: str, batch_size: int = 1024, input_size: int = 2500,
                 zero_epsilon: float = 1e-7, plot=False, plot_positives=False, tagged_data: bool = False,
                 target_name: str = "", threshold=0.5, smooth=False, sherlock=False, fill_gaps=True,
-                min_gap_days=0.25):
+                min_gap_days=0.25, step_size=1):
         """
         Computes the SANTO in-transit score of every cadence of the given light curves.
 
@@ -283,6 +283,9 @@ class SANTO(WithLogging):
             training set. Disable it to reproduce the behaviour of exoml <= 1.4.0.
         min_gap_days : float
             Minimum gap duration to be filled when ``fill_gaps`` is enabled.
+        step_size : int
+            Cadences between consecutive window centers (1: one window per cadence, as in exoml <= 1.4.0). Every
+            cadence is still covered by ``input_size / step_size`` windows; the cost falls by ``step_size``.
 
         Returns
         -------
@@ -294,7 +297,7 @@ class SANTO(WithLogging):
             Detection statistics when ``tagged_data`` is enabled.
         """
         self.load_model(model_dir)
-        generator = SantoPredictGenerator(lcs_dir, target_files, input_size=input_size, step_size=1,
+        generator = SantoPredictGenerator(lcs_dir, target_files, input_size=input_size, step_size=step_size,
                                           batch_size=batch_size, zero_epsilon=zero_epsilon, smooth=smooth,
                                           sherlock=sherlock, fill_gaps=fill_gaps, min_gap_days=min_gap_days)
         filled_predictions = self.predict_generator_windows(generator, input_size)
@@ -359,18 +362,20 @@ class SANTO(WithLogging):
         return np.concatenate([left, right])
 
     @staticmethod
-    def accumulate_window_predictions(window_predictions, row_start, half_window, weights, scores, weight_sums):
+    def accumulate_window_predictions(window_predictions, centers, half_window, weights, scores, weight_sums):
         """
-        Adds the outputs of consecutive windows to the per-cadence weighted sums.
+        Adds the outputs of windows to the per-cadence weighted sums.
 
-        The window of row ``j`` is centered at cadence ``j``, so its output position ``k``
-        corresponds to cadence ``j - half_window + k``. Positions ``1 .. input_size - 1`` are
-        used, as in exoml <= 1.4.0.
+        The window centered at cadence ``j`` (``centers``: one center per window, or the first center of consecutive
+        windows as an int, the layout of exoml <= 1.4.0) has its output position ``k`` at cadence
+        ``j - half_window + k``. Positions ``1 .. input_size - 1`` are used, as in exoml <= 1.4.0.
         """
         rows = len(scores)
         input_size = window_predictions.shape[1]
-        for item_index, window_prediction in enumerate(window_predictions):
-            first_cadence = row_start + item_index - half_window
+        if np.isscalar(centers):
+            centers = centers + np.arange(len(window_predictions))
+        for window_prediction, center in zip(window_predictions, centers):
+            first_cadence = int(center) - half_window
             k_start = max(1, -first_cadence)
             k_end = min(input_size, rows - first_cadence)
             if k_start >= k_end:
@@ -397,7 +402,8 @@ class SANTO(WithLogging):
             batch_info = generator.generator_info_df.iloc[batch_index]
             file_number = int(batch_info["file_number"])
             window_predictions = np.asarray(self.model.predict_on_batch([fluxes, cadences]))
-            self.accumulate_window_predictions(window_predictions, int(batch_info["row_start"]), half_window,
+            centers = generator.files[file_number]["centers"][int(batch_info["row_start"]):int(batch_info["row_end"])]
+            self.accumulate_window_predictions(window_predictions, centers, half_window,
                                                weights, scores[file_number], weight_sums[file_number])
         return [file_scores / np.where(file_weight_sums > 0, file_weight_sums, 1)
                 for file_scores, file_weight_sums in zip(scores, weight_sums)]
