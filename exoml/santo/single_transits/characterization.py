@@ -51,6 +51,10 @@ class CharacterizationOptions:
     known_transit_tolerance_days : float
         Events closer than ``max(tolerance, duration)`` to a known transit get
         ``status = 'known_transit'``.
+    fap_bootstrap_samples : int
+        Bootstrap resamples of the GEV fit for ``fap_upper`` (:func:`fit.null_false_alarm`, its own random stream);
+        0 skips it (``fap_upper`` and ``expected_false`` NaN, every other column unchanged), more than half of the
+        time of an event otherwise.
     null_positions, injections, period_samples : int
         Sizes of the random null search (when ``null_scan`` is off), the injection-recovery test
         and the period sampling.
@@ -110,6 +114,7 @@ class CharacterizationOptions:
     transit_edge_margin: float = 1.0
     auxiliary_false_flag_rate: float = 0.01
     auxiliary_null_positions: int = 1000
+    fap_bootstrap_samples: int = stfit.FAP_BOOTSTRAP_SAMPLES
 
 
 @dataclass
@@ -385,7 +390,8 @@ def characterize_event(time, flux, t0, duration_points, cadence_s, scores=None, 
     correlation_days = (fit['t0_offsets'][-1] - fit['t0_offsets'][0]) + fit['durations'][-1]
     block_size = int(np.ceil(correlation_days / scan_step)) if options.null_scan else 1
     significance = stfit.false_alarm_statistics(fit['snr'], null, len(time) * cadence_days, duration_guess,
-                                                rng=seed, block_size=block_size)
+                                                bootstrap_samples=options.fap_bootstrap_samples, rng=seed,
+                                                block_size=block_size)
     beta = significance['beta']
     beta_source = 'nulls'
     if not np.isfinite(beta):

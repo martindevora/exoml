@@ -468,6 +468,12 @@ def false_alarm_statistics(event_snr, null, usable_days, duration_guess, bootstr
     p_value = (1 + np.sum(snr_max[valid] >= event_snr) / block_size) / (1 + n / block_size)
     tail = null_false_alarm(event_snr, snr_max[valid], bootstrap_samples=bootstrap_samples, rng=rng,
                             block_size=block_size)
+    if bootstrap_samples == 0:
+        # no bootstrap (its own random stream, so nothing else changes): no upper value, no expected_false
+        tail['fap_upper'] = np.nan
+        return {'p_value': p_value, **tail, 'expected_false': np.nan, 'expected_false_empirical': p_value * n_trials,
+                'n_trials': n_trials, 'beta': max(1.0, _robust_std(np.asarray(null['snr_fixed'], dtype=float)[valid])),
+                'n_null': n}
     probability = tail['fap_upper'] if np.isfinite(tail['fap_upper']) else p_value
     beta = max(1.0, _robust_std(np.asarray(null['snr_fixed'], dtype=float)[valid]))
     return {'p_value': p_value, **tail, 'expected_false': probability * n_trials,
