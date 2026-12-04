@@ -1,4 +1,6 @@
 tensorflow==2.19.0
+# keras 3.16 cannot save a model compiled with the bound-method metrics of Haunter
+keras<3.16
 keras_nlp==0.21.1
 #dearwatson==0.7.15
 lcbuilder==0.27.2
