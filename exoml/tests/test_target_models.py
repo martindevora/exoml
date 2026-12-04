@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from exoml.haunter.haunter import Haunter, StandardizeScaler
-from exoml.haunter.haunter_generator import HaunterModelGenerator
+from exoml.haunter.haunter_generator import HaunterModelGenerator, INPUT_FEATURES, OUTPUT_TARGETS
 from exoml.iatson.IATSON_planet import IATSON_planet
 from exoml.ml.model.base_model import HyperParams
 from exoml.santo.SANTO import SANTO, clean_to_float, weighted_binary_crossentropy_param
@@ -76,26 +76,16 @@ def test_haunter_mock_model_prediction_is_finite_and_batched():
 
 
 def test_haunter_generator_handles_partial_batch():
-    columns = {
-        "input_mass_Mearth_norm": [0.1, 0.2, 0.3],
-        "input_CMF_norm": [0.1, 0.2, 0.3],
-        "input_Zenv_norm": [0.1, 0.2, 0.3],
-        "input_Zwater_core_norm": [0.1, 0.2, 0.3],
-        "input_Tsurf_K_norm": [0.1, 0.2, 0.3],
-        "input_Psurf_bar_norm": [0.1, 0.2, 0.3],
-        "output_radius_Rearth_norm": [0.1, 0.2, 0.3],
-        "output_entropy_log10_1000bar_SI_norm": [0.1, 0.2, 0.3],
-        "output_log10_f_s_SI_norm": [0.1, 0.2, 0.3],
-        "output_log10_temperature_1000bar_K_norm": [0.1, 0.2, 0.3],
-    }
-    generator = HaunterModelGenerator(pd.DataFrame(columns), batch_size=2, input_size=6, shuffle=False)
+    columns = {c + "_norm": [0.1, 0.2, 0.3] for c in INPUT_FEATURES + OUTPUT_TARGETS}
+    n_inputs = len(INPUT_FEATURES)
+    generator = HaunterModelGenerator(pd.DataFrame(columns), batch_size=2, input_size=n_inputs, shuffle=False)
 
     assert len(generator) == 2
     first_x, first_y = generator[0]
     second_x, second_y = generator[1]
-    assert first_x.shape == (2, 6)
+    assert first_x.shape == (2, n_inputs)
     assert first_y.shape == (2, 4)
-    assert second_x.shape == (1, 6)
+    assert second_x.shape == (1, n_inputs)
     assert second_y.shape == (1, 4)
 
 
