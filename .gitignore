@@ -1,2 +1,6 @@
 /dist/
 /exoml/exoml.egg-info/
+__pycache__/
+/build/
+/.tox/
+tests.log

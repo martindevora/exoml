@@ -1,0 +1,46 @@
+name: exoml tests
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+
+jobs:
+  test:
+    name: test ${{ matrix.py }} - ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - Ubuntu
+        py:
+          - "3.11"
+        toxenv:
+          - "py311-gha"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup python for test ${{ matrix.py }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.py }}
+          cache: pip
+      - name: Install tox
+        run: python -m pip install tox
+      - name: Run test suite
+        run: tox -vv -e "${{ matrix.toxenv }}"
+        env:
+          PYTEST_ADDOPTS: "-vv"
+
+  package:
+    name: the built package installs and runs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Build, install in a clean environment and check
+        run: bash tools/verify_package.sh python

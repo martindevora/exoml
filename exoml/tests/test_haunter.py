@@ -5,6 +5,7 @@ import unittest
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 import numpy as np
 import pandas as pd
+import pytest
 
 from exoml.haunter.haunter import Haunter
 from exoml.haunter.haunter_generator import INPUT_FEATURES, OUTPUT_TARGETS
@@ -60,6 +61,7 @@ class HaunterTest(unittest.TestCase):
         table = Haunter.evaluate_predictions(data)
         self.assertLess(table['median_rel_%'].max(), 1e-3)
 
+    @pytest.mark.integration
     def test_it_trains_saves_and_loads(self):
         with tempfile.TemporaryDirectory() as directory:
             simulations(600).to_csv(f"{directory}/models_for_ML_training_noduplicates.csv", index=False)

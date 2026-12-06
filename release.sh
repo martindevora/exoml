@@ -34,7 +34,7 @@ fi
 echo "GIT TAG IS ${git_tag}"
 if [[ "${run_tests}" == true ]]; then
   echo "Run all tests"
-  python -m tox -r -e py311 > tests.log
+  python -m tox -r -e py311-gha,py311-local > tests.log
   tests_results=$(grep "congratulations" tests.log || true)
   if [[ -z "${tests_results}" ]]; then
     echo "Tests failed; release aborted." >&2
@@ -52,6 +52,8 @@ RELEASE_PYTHON="${CONDA_BASE}/envs/exoml-reqs/bin/python"
 sed -i '16s/.*/version = "'${git_tag}'"/' pyproject.toml
 "${RELEASE_PYTHON}" -m pip install -q build
 "${RELEASE_PYTHON}" -m pip install .
+# What the tests of the repository cannot see, because they run on the source tree: the package built and installed in a clean environment
+if [ -f tools/verify_package.sh ]; then bash tools/verify_package.sh "${RELEASE_PYTHON}"; fi
 git add pyproject.toml
 git commit -m "Preparing release ${git_tag}"
 git tag ${git_tag} -m "New release"
