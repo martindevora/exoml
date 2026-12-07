@@ -30,7 +30,7 @@ without saying so: dearwatson and SHERLOCK load what exoml saves, and old weight
 | Consumer | Imports | Notes |
 |---|---|---|
 | dearwatson | `exoml.iatson.IATSON_planet`, `exoml.ml.model.base_model.HyperParams` | `Watson.run_iatson`; the weights are downloaded by dearwatson |
-| SHERLOCK | `exoml.santo.SANTO` (single-transit search), `exoml.haunter.haunter.Haunter` (`sherlockpipe/haunter.py`, a standalone script that SHERLOCK does not run) | the Haunter script is broken with the weights of the old 10-fold models |
+| SHERLOCK | `exoml.santo.SANTO` (single-transit search), `exoml.santo.single_transits` (`search_star`, the calibrated MORIARTY search of one star; `moriarty_model_path`), `exoml.haunter.haunter.Haunter` (`sherlockpipe/haunter.py`, a standalone script that SHERLOCK does not run) | the Haunter script is broken with the weights of the old 10-fold models |
 
 `test_smoke.py` fails if one of these modules is recorded as broken.
 
@@ -51,6 +51,19 @@ normalization: the simulations are deterministic), Huber loss, cosine schedule a
 log10 of the distance to 1000 bar as an input. The commit messages report ~0.1-0.8 % median error (not re-measured here, the
 simulations are not in the repository). The inputs and the saved models changed: weights of the old Haunter do not load.
 
+### MORIARTY search of one star (`exoml/santo/single_transits/search.py`)
+
+`search_star` is a port of the catalogue search of the calibration repository (`moriarty-calibration`, `stcal.catalog_search` and the v2
+steps): each constant names its decision there (21, 24, 25, 26, 28, 29). **Its behaviour is the calibration**: do not change a
+constant, a rule or the order of the steps without a decision of the owner and a new equivalence check (`search_star` against the
+`events.csv` / `candidates.csv` of a catalogue search; the first one, 2026-12-07, is in the pull request that added the module). The
+existing functions it calls (`select_event`, `characterize_event`, `local_transit_statistics`, `SANTO.predict`) are the calibrated
+ones too. The random seed of an event is `event_seed(object_id, t0)`: the same events with another `object_id` get other null and
+period draws. Not applied per star: the shared-time vetoes (decisions 13 and 30). The model is the asset of the release
+`moriarty-model-1` (SHA256 in `MORIARTY_MODEL_SHA256`); changing the model is a new tag and a new hash, never a replaced asset. The
+characterization `Pool` (`workers > 1`) is spawned (TensorFlow is loaded in the parent) with one BLAS thread per worker;
+`test_characterization_in_worker_processes_matches_one_process` walks it.
+
 ## Environment
 
 Use a virtual environment with the pins of `requirements.txt` (TensorFlow is ~2 GB). The tests hide the GPU (`CUDA_VISIBLE_DEVICES=-1`).
@@ -59,7 +72,7 @@ Use a virtual environment with the pins of `requirements.txt` (TensorFlow is ~2 
 ## Build and test
 
 ```bash
-python -m pytest exoml/tests                      # everything, ~10 s
+python -m pytest exoml/tests                      # everything, ~5 min on 2 workers (docs/TESTING.md)
 tox -e py311-gha                                  # what the CI runs: offline, not slow, sockets closed
 tox -e py311-local                                # every test, what the release adds
 bash tools/verify_package.sh python               # build, install in a clean environment, check (a few minutes: TensorFlow)
@@ -72,9 +85,10 @@ in `exoml/tests/known_broken_modules.py`; never silence a new import error by ad
 
 ## Pools and threads
 
-exoml creates **one** `Pool`: `preparation/parser_utils.py` (`create_star_csvs`), which queries a star catalogue and writes a CSV per
-target. It does no linear algebra, so the rule of the other repositories (a `Pool` starts its workers with one BLAS thread) does not
-apply and there is no initializer. If a `Pool` is added whose tasks run numpy or scipy linear algebra, add the initializer
+exoml creates **two** pools. `preparation/parser_utils.py` (`create_star_csvs`) queries a star catalogue and writes a CSV per
+target; it does no linear algebra, so the rule of the other repositories (a `Pool` starts its workers with one BLAS thread) does not
+apply and there is no initializer. `santo/single_transits/search.py` (`search_star(workers > 1)`) characterizes the events in a
+spawned `ProcessPoolExecutor` whose initializer limits BLAS to one thread (`threadpoolctl`). If a `Pool` is added whose tasks run numpy or scipy linear algebra, add the initializer
 (`threadpoolctl.threadpool_limits(limits=1, user_api="blas")`, see `watson/watson.py`) and a test that walks the code. The
 `use_multiprocessing=True` arguments of Keras are Keras's own workers, not a `Pool` of the package. `exoml/ml/thread_config.py`
 sets the TensorFlow threads globally (`setup_threads`) and is only called, commented out, from launchers.

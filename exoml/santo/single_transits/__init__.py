@@ -13,6 +13,15 @@ WATSON, shared by the TOI search launcher and SHERLOCK:
 * ``decision``: the calibrated vetoes on the measured statistics (:class:`VettingThresholds`,
   :func:`is_single_transit_candidate`).
 * ``plots``: event and characterization figures.
+* ``search``: :func:`search_star`, the calibrated MORIARTY search of one light curve in one call (segments, network
+  scores, regions, selection, characterization and the calibrated decision of the catalogue search), and
+  :func:`moriarty_model_path`, which finds or downloads the fine-tuned model.
+
+Calibrated search of one star (what SHERLOCK runs)::
+
+    events = search_star(time, flux, star=StarParameters(radius=0.5, mass=0.5), lc_data=lc_data,
+                         object_id='TIC 14297146')
+    events.loc[events['candidate']]
 
 Typical use on one light curve::
 
@@ -35,3 +44,6 @@ from exoml.santo.single_transits.ephemerides import KnownTransit, close_to_known
     known_transits_from_tois, known_transits_mask, near_known_transit, near_secondary_eclipse
 from exoml.santo.single_transits.regions import STATS_COLUMNS, classify_regions, detect_events, score_extent
 from exoml.santo.single_transits.selection import momentum_dump_times, select_event
+from exoml.santo.single_transits.search import EVENT_COLUMNS, MORIARTY_MODEL_SHA256, MORIARTY_MODEL_URL, \
+    PASS_COLUMNS, calibrated_select_event, decide, moriarty_model_path, network_threshold, search_star, \
+    segment_bounds
