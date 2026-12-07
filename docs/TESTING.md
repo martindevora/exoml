@@ -8,7 +8,14 @@ SHERLOCK, lcbuilder and dearwatson (`docs/TESTING.md` of each), so a person or a
 
 15 tests plus one import check per module (82 modules), ~10 s with the sockets closed (the passed and skipped counts depend on what else is
 installed, see "The modules that do not import"). Nothing needs the
-network or takes a minute: exoml reads files and trains small networks. That is why the stages below are simple, and why this page
+network or takes a minute: exoml reads files and trains small networks.
+
+Update of 2026-12-07 (branch with the MORIARTY single-transit modules and `search_star`, 8 cores pinned, 2 workers, the
+`sherlock311` environment without pytest-timeout and pytest-socket): 106 tests plus the import checks, 198 passed and 8 skipped in
+~290 s. The MORIARTY characterization tests run the calibrated null and injection searches, hence the longer gate; 13 of the tests are
+`test_single_transits_search.py` (~45 s, three of them `integration`). The download of the MORIARTY model is tested with a fake
+download (no network); the equivalence of `search_star` with the calibrated catalogue search needs the catalogue data and is not a
+test of the repository (see the open items). That is why the stages below are simple, and why this page
 also says what is **not** tested.
 
 ## The two axes
@@ -77,6 +84,9 @@ lists with their reason in `exoml/tests/known_broken_modules.py`:
 
 - The launchers at the root (`haunter_launch.py`, `santo_launch.py`, the `iatson_*` ones) are not tested: they need data that is not in
   the repository. A tiny synthetic training set would let them become `e2e`.
+- `search_star` against the calibrated chain on real light curves (done by hand on 2026-12-07 on 6 light curves of the PLATO and
+  M-dwarf pilots, see the pull request): it needs the catalogue light curves, the calibration outputs and the 47 MB model. A small
+  frozen fixture (one light curve, its scores and the expected events) would make it a `regression` test.
 - `IATSON_planet`, `SANTO` and the data preparation have unit tests of their small functions only; their training is not exercised.
 - A `verify_release.sh` (the published version installed from PyPI in a clean container) like the one of SHERLOCK.
 - Decide the 7 broken modules: repair, move to a separate package, or delete.

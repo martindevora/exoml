@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### MORIARTY: the calibrated search of one star
+
+- `exoml.santo.single_transits.search` (exported from `exoml.santo.single_transits`): `search_star`, the chain of the catalogue search
+  of the MORIARTY paper on one light curve (ported from the calibration repository `moriarty-calibration`, `stcal.v2_segments`,
+  `stcal.v2_predict`, `stcal.regions` / `stcal.v2_regions`, `stcal.v2_events`, `stcal.events`, `stcal.catalog_search`,
+  `stcal.gap_veto`, `stcal.background_veto`), with the calibrated thresholds (decisions 24 and 29), the selection of decisions 21 and
+  28, the gap veto (decision 25) and the background veto (decision 26). Every event with network score >= 0.5 is returned with a
+  pass column per mandatory filter. Not applied: the shared-time vetoes (decisions 13 and 30), which need many stars.
+- `moriarty_model_path`: the fine-tuned model from an explicit path, `EXOML_MORIARTY_MODEL`, or a download of the asset of the release
+  `moriarty-model-1` into `~/.exoml/models/` with a SHA256 check. The model is published as the asset of the GitHub release `moriarty-model-1` (SHA256 `b34193a7…7076c`).
+- Equivalence with the calibrated chain measured on 6 light curves of the PLATO and M-dwarf pilots (same events, selections, statuses
+  and candidates; bit for bit once the CSV round trip of the calibration is reproduced): see the pull request.
+- No existing function changed behaviour.
+- The MORIARTY work of the paper, merged from its branch: the reusable single-transit package `exoml.santo.single_transits`
+  (regions, a priori selection, box fit with null distributions and FAP, period constraints, shape test, centroid / pointing /
+  background series, the decision on calibrated thresholds), SANTO prediction with a window stride (`step_size`) and fixed batch
+  shape, the real-light-curve training set at any cadence (60-1800 s) and mission, fine-tuning and from-scratch training
+  launchers, packed-split evaluation and model comparison, and the TOI search launcher (`santo_toi_search_launch.py`).
+
 ### Testing and CI
 
 - The CI ran **no test** (`tox.ini` asked for `tox-conda` in `requires`; without conda the job ended green in seconds) and there was no

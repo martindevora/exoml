@@ -35,15 +35,17 @@ from exoml.ml.log.with_logging import WithLogging
 from exoml.ml.model.base_model import HyperParams
 from exoml.santo.santo_folded_predict_generator import SantoFoldedPredictGenerator
 from exoml.santo.santo_generator import SantoGenerator
-from exoml.santo.santo_predict_generator import SantoPredictGenerator
+from exoml.santo.santo_predict_generator import SantoPredictGenerator, load_prediction_file
+from exoml.santo.single_transits.regions import STATS_COLUMNS, classify_regions
 
 
 def weighted_binary_crossentropy_param(weight=1):
     def weighted_binary_crossentropy(y_true, y_pred, weight=weight):
-        y_true = K.clip(y_true, K.epsilon(), 1 - K.epsilon())
-        y_pred = K.clip(y_pred, K.epsilon(), 1 - K.epsilon())
-        logloss = -(y_true * K.log(y_pred) * weight + (1 - y_true) * K.log(1 - y_pred))
-        return K.mean(logloss, axis=-1)
+        epsilon = keras.config.epsilon()
+        y_true = keras.ops.clip(keras.ops.cast(y_true, y_pred.dtype), epsilon, 1 - epsilon)
+        y_pred = keras.ops.clip(y_pred, epsilon, 1 - epsilon)
+        logloss = -(y_true * keras.ops.log(y_pred) * weight + (1 - y_true) * keras.ops.log(1 - y_pred))
+        return keras.ops.mean(logloss, axis=-1)
 
     return weighted_binary_crossentropy
 
@@ -93,10 +95,13 @@ class SANTO(WithLogging):
         ModelWeightsLogger().log_model_weights(self.model)
         return self
 
-    def initialize(self, lcs_dir, output_dir, hyperparams: HyperParams, input_dim=500,
-                   cores=os.cpu_count() // 2, load_checkpoint=False):
+    def build_model(self, hyperparams: HyperParams, input_dim=500):
+        """
+        The SANTO network with fresh weights: flux window (input_dim, 1) plus cadence in hours, one sigmoid score per
+        cadence. Dropout, spatial dropout and L1/L2 (dense layers) come from ``hyperparams``.
+        """
         input_layer = keras.Input(shape=(input_dim, 1), name="input")
-        cadences_layer = keras.Input(shape=(1), name="cadences_input")
+        cadences_layer = keras.Input(shape=(1,), name="cadences_input")
         if self.transformer_layers > 0:
             outputs = TransformerClassifier(
                 num_heads=self.transformer_heads,
@@ -178,9 +183,13 @@ class SANTO(WithLogging):
             #                   kernel_regularizer=tf.keras.regularizers.L1L2(l1=hyperparams.l1_regularization, l2=hyperparams.l2_regularization))(flux_branch)
             flux_branch = keras.layers.Dropout(hyperparams.dropout_rate)(flux_branch)
             outputs: keras.layers.Layer = keras.layers.Dense(input_dim, activation="sigmoid")(flux_branch)
-        print("Preparing data sets")
-        self.model: keras.Model = keras.Model(inputs=[input_layer, cadences_layer], outputs=outputs)
+        return keras.Model(inputs=[input_layer, cadences_layer], outputs=outputs)
+
+    def initialize(self, lcs_dir, output_dir, hyperparams: HyperParams, input_dim=500,
+                   cores=os.cpu_count() // 2, load_checkpoint=False):
+        self.model = self.build_model(hyperparams, input_dim)
         self.model.run_eagerly = hyperparams.run_eagerly
+        print("Preparing data sets")
         model_path = output_dir + self._get_model_dir()
         train_filenames, validation_filenames, test_filenames = \
             self.prepare_training_data(lcs_dir, model_path, hyperparams.batch_size, hyperparams.train_percent,
@@ -194,13 +203,21 @@ class SANTO(WithLogging):
         model_path = output_dir + self._get_model_dir()
         if not os.path.exists(model_path):
             os.mkdir(model_path)
-        train_df = pd.read_csv(model_path + '/train_dataset.csv')
-        train_filenames = train_df.loc[:, 'name'].tolist()
-        validation_df = pd.read_csv(model_path + '/validation_dataset.csv')
-        validation_filenames = validation_df.loc[:, 'name'].tolist()
-        training_batch_generator = self.instance_generator(train_filenames, lcs_dir, hyperparams.batch_size,
-                                                           input_dim, None, hyperparams.zero_epsilon,
-                                                           shuffle=False, step_indexes=step_indexes, from_arrays=False)
+        packed = os.path.exists(os.path.join(lcs_dir, 'train_flux.npy'))
+        if packed:
+            # packed set of santo_real_data_generator: in-memory batches, star-level split already made
+            from exoml.santo.santo_generator import SantoArrayGenerator
+            training_batch_generator = SantoArrayGenerator(lcs_dir, 'train', hyperparams.batch_size, shuffle=True,
+                                                           limit=hyperparams.training_set_limit)
+        else:
+            train_df = pd.read_csv(model_path + '/train_dataset.csv')
+            train_filenames = train_df.loc[:, 'name'].tolist()
+            validation_df = pd.read_csv(model_path + '/validation_dataset.csv')
+            validation_filenames = validation_df.loc[:, 'name'].tolist()
+            training_batch_generator = self.instance_generator(train_filenames, lcs_dir, hyperparams.batch_size,
+                                                               input_dim, None, hyperparams.zero_epsilon,
+                                                               shuffle=False, step_indexes=step_indexes,
+                                                               from_arrays=False)
         steps_per_epoch = training_batch_generator.steps_per_epoch()
         optimizer: keras.optimizers.Optimizer = self.build_optimizer(hyperparams, steps_per_epoch)
         loss, accuracy = self.instance_loss_accuracy(hyperparams)
@@ -213,10 +230,14 @@ class SANTO(WithLogging):
                 ") (self.input_size," + str(input_dim) +
                 ") (zero_epsilon," + str(hyperparams.zero_epsilon) +
                 ")")
-            validation_batch_generator = self.instance_generator(validation_filenames, lcs_dir, hyperparams.batch_size,
-                                                                 input_dim, None, hyperparams.zero_epsilon,
-                                                                 shuffle=False, step_indexes=step_indexes,
-                                                                 from_arrays=False)
+            if packed:
+                validation_batch_generator = SantoArrayGenerator(lcs_dir, 'validation', hyperparams.batch_size,
+                                                                 shuffle=False)
+            else:
+                validation_batch_generator = self.instance_generator(validation_filenames, lcs_dir,
+                                                                     hyperparams.batch_size, input_dim, None,
+                                                                     hyperparams.zero_epsilon, shuffle=False,
+                                                                     step_indexes=step_indexes, from_arrays=False)
             for callback in hyperparams.callbacks:
                 if issubclass(callback.__class__, ModelDirDataAwareCallback):
                     callback.set_model_dir(model_path)
@@ -247,106 +268,58 @@ class SANTO(WithLogging):
 
     def predict(self, lcs_dir: str, target_files: list, model_dir: str, batch_size: int = 1024, input_size: int = 2500,
                 zero_epsilon: float = 1e-7, plot=False, plot_positives=False, tagged_data: bool = False,
-                target_name: str = "", threshold=0.5, smooth=False, sherlock=False):
+                target_name: str = "", threshold=0.5, smooth=False, sherlock=False, fill_gaps=True,
+                min_gap_days=0.25, step_size=1):
+        """
+        Computes the SANTO in-transit score of every cadence of the given light curves.
+
+        One window of ``input_size`` cadences is predicted per cadence and the score of each
+        cadence is the triangular-weighted mean of the window outputs covering it.
+
+        Parameters
+        ----------
+        fill_gaps : bool
+            Represent the long gaps as zero flux cadences over a regular grid, as in the
+            training set. Disable it to reproduce the behaviour of exoml <= 1.4.0.
+        min_gap_days : float
+            Minimum gap duration to be filled when ``fill_gaps`` is enabled.
+        step_size : int
+            Cadences between consecutive window centers (1: one window per cadence, as in exoml <= 1.4.0). Every
+            cadence is still covered by ``input_size / step_size`` windows; the cost falls by ``step_size``.
+
+        Returns
+        -------
+        files_predictions : dict
+            Score per cadence for each target file, with the same length as the file.
+        files_predictions_spectra : dict
+            Autocorrelation lags and spectrum of the scores for each target file.
+        stats_df : pandas.DataFrame
+            Detection statistics when ``tagged_data`` is enabled.
+        """
         self.load_model(model_dir)
-        half_window = input_size // 2
-        generator = SantoPredictGenerator(lcs_dir, target_files, input_size=input_size, step_size=1,
+        generator = SantoPredictGenerator(lcs_dir, target_files, input_size=input_size, step_size=step_size,
                                           batch_size=batch_size, zero_epsilon=zero_epsilon, smooth=smooth,
-                                          sherlock=sherlock)
-        predictions = self.model.predict(generator)
-        left = np.linspace(0.1, 1.0, input_size // 2, endpoint=False)
-        right = np.linspace(1.0, 0.1, input_size // 2)
-        triangle_weights = np.concatenate([left, right])
-        current_index = 0
+                                          sherlock=sherlock, fill_gaps=fill_gaps, min_gap_days=min_gap_days)
+        filled_predictions = self.predict_generator_windows(generator, input_size)
         files_predictions = {}
         files_predictions_spectra = {}
-        stats_df = pd.DataFrame(
-            columns=['target_file', 'type', 'depth', 'std', 'snr', 't0', 'duration_points', 'max_score'])
-        for target_file in target_files:
-            file_content = pd.read_csv(lcs_dir + '/' + target_file, sep=',', header=None).values
-            flux_key = 1
-            time_key = 0
-            tags_key = 2
-            if sherlock:
-                file_content = file_content[1:]
-                file_content = np.transpose(file_content)
-            if file_content.shape[0] > 40:
-                file_content = file_content[1:]
-                file_content = np.transpose(file_content)
-                time_key = 1
-                flux_key = 2
-                tags_key = 3
-            file_content = np.vectorize(clean_to_float)(file_content)
-            file_predictions = predictions[current_index:current_index + file_content.shape[1]]
-            N = file_predictions.shape[0]
-            final_preds = np.zeros(N)
-            weight_sums = np.zeros(N)
-            for i in range(N):
-                j_start = max(0, i - half_window)
-                j_end = min(N, i + half_window)
-                # corresponding columns in the prediction matrix
-                js = np.arange(j_start, j_end)
-                ks = half_window - (js - i)
-                # Remove invalid ks (outside [0, 2499])
-                valid_mask = (ks >= 0) & (ks < input_size)
-                js = js[valid_mask]
-                ks = ks[valid_mask]
-                pred_values = predictions[js, ks]
-                weights = triangle_weights[half_window - (js - i)]
-                final_preds[i] = np.sum(pred_values * weights)
-                weight_sums[i] = np.sum(weights)
-            final_preds /= weight_sums
-            files_predictions[target_file] = final_preds
+        stats_rows = []
+        for file_number, target_file in enumerate(target_files):
+            file_content, time_key, flux_key, tags_key = load_prediction_file(lcs_dir + '/' + target_file, sherlock)
+            files_predictions[target_file] = \
+                filled_predictions[file_number][generator.files[file_number]["original_indexes"]]
+            N = files_predictions[target_file].shape[0]
             if tagged_data:
-                is_dip = (file_content[tags_key][0:N] < 1) & (file_content[tags_key][0:N] > zero_epsilon)
-                diff = np.diff(is_dip.astype(int))
-                transit_starts = np.where(diff == 1)[0] + 1
-                transit_ends = np.where(diff == -1)[0] + 1
-                if is_dip[0]:
-                    transit_starts = np.insert(transit_starts, 0, 0)
-                if is_dip[-1]:
-                    transit_ends = np.append(transit_ends, len(is_dip))
-                is_positive = files_predictions[target_file] >= threshold
-                diff = np.diff(is_positive.astype(int))
-                positive_starts = np.where(diff == 1)[0] + 1
-                positive_ends = np.where(diff == -1)[0] + 1
-                if is_positive[0]:
-                    positive_starts = np.insert(positive_starts, 0, 0)
-                if is_positive[-1]:
-                    positive_ends = np.append(positive_ends, len(is_dip))
-                std = np.nanstd(file_content[flux_key][0:N])
-                for start, end in zip(transit_starts, transit_ends):
-                    region_preds = files_predictions[target_file][start:end]
-                    t0 = np.nanmedian(file_content[time_key][start:end][len(region_preds) // 2])
-                    depth = np.nanmedian(file_content[flux_key][start:end][len(region_preds) // 2])
-                    snr = (1 - depth) / std * np.sqrt(len(region_preds))
-                    if np.any(region_preds > threshold):
-                        target_stats = {'target_file': [target_file], 'type': ['tp'], 'depth': [depth], 'std': [std],
-                                        'snr': [snr], 't0': [t0], 'duration_points': [end - start],
-                                        'max_score': [np.max(region_preds)]}
-                    else:
-                        target_stats = {'target_file': [target_file], 'type': ['fn'], 'depth': [depth], 'std': [std],
-                                        'snr': [snr], 't0': [t0], 'duration_points': [end - start],
-                                        'max_score': [np.max(region_preds)]}
-                    stats_df = pd.concat([stats_df, pd.DataFrame.from_dict(target_stats)], ignore_index=True)
-                for start, end in zip(positive_starts, positive_ends):
-                    region_model = file_content[tags_key][start:end]
-                    region_preds = files_predictions[target_file][start:end]
-                    t0 = np.nanmedian(file_content[time_key][start:end][len(region_model) // 2])
-                    depth = np.nanmedian(file_content[flux_key][start:end][len(region_model) // 2])
-                    snr = (1 - depth) / std * np.sqrt(len(region_model))
-                    if not np.any((region_model < 1) & (region_model > zero_epsilon)):
-                        target_stats = {'target_file': [target_file], 'type': ['fp'], 'depth': [depth], 'std': [std],
-                                        'snr': [snr], 't0': [t0], 'duration_points': [end - start],
-                                        'max_score': [np.max(region_preds)]}
-                        stats_df = pd.concat([stats_df, pd.DataFrame.from_dict(target_stats)], ignore_index=True)
-                target_stats_df = stats_df.loc[stats_df['target_file'] == target_file]
-                target_tps = target_stats_df.loc[target_stats_df['type'] == 'tp', 'type'].count()
-                target_fps = target_stats_df.loc[target_stats_df['type'] == 'fp', 'type'].count()
-                target_fns = target_stats_df.loc[target_stats_df['type'] == 'fn', 'type'].count()
-                logging.info(f"Target {target_file} stats: precision={target_tps / (target_tps + target_fps)}, "
-                             f"recall={target_tps / (target_tps + target_fns)}, tps={target_tps}, "
-                             f"fps={target_fps}, fns={target_fns}")
+                target_rows = classify_regions(target_file, file_content[time_key][0:N], file_content[flux_key][0:N],
+                                               file_content[tags_key][0:N], files_predictions[target_file],
+                                               threshold=threshold, zero_epsilon=zero_epsilon)
+                stats_rows = stats_rows + target_rows
+                counts = {region_type: sum(1 for row in target_rows if row['type'] == region_type)
+                          for region_type in ('tp', 'fp', 'fn')}
+                precision = counts['tp'] / (counts['tp'] + counts['fp']) if counts['tp'] + counts['fp'] > 0 else np.nan
+                recall = counts['tp'] / (counts['tp'] + counts['fn']) if counts['tp'] + counts['fn'] > 0 else np.nan
+                logging.info(f"Target {target_file} stats: precision={precision}, recall={recall}, "
+                             f"tps={counts['tp']}, fps={counts['fp']}, fns={counts['fn']}")
             # LOMB SCARGLE POWER COMPUTATION
             # ls = LombScargle(file_content[time_key][0:N], files_predictions[target_file])
             # frequencies = np.linspace(1 / ((file_content[time_key][N - 1] - file_content[time_key][0]) * 2 / 3), 1 / 0.1, N)
@@ -379,8 +352,65 @@ class SANTO(WithLogging):
                 plt.clf()
                 plt.close()
             files_predictions_spectra[target_file] = (power_x, files_predictions_spectra[target_file])
-            current_index = current_index + len(file_content)
+        stats_df = pd.DataFrame(stats_rows, columns=STATS_COLUMNS)
         return files_predictions, files_predictions_spectra, stats_df
+
+    @staticmethod
+    def window_weights(input_size):
+        left = np.linspace(0.1, 1.0, input_size // 2, endpoint=False)
+        right = np.linspace(1.0, 0.1, input_size // 2)
+        return np.concatenate([left, right])
+
+    @staticmethod
+    def accumulate_window_predictions(window_predictions, centers, half_window, weights, scores, weight_sums):
+        """
+        Adds the outputs of windows to the per-cadence weighted sums.
+
+        The window centered at cadence ``j`` (``centers``: one center per window, or the first center of consecutive
+        windows as an int, the layout of exoml <= 1.4.0) has its output position ``k`` at cadence
+        ``j - half_window + k``. Positions ``1 .. input_size - 1`` are used, as in exoml <= 1.4.0.
+        """
+        rows = len(scores)
+        input_size = window_predictions.shape[1]
+        if np.isscalar(centers):
+            centers = centers + np.arange(len(window_predictions))
+        for window_prediction, center in zip(window_predictions, centers):
+            first_cadence = int(center) - half_window
+            k_start = max(1, -first_cadence)
+            k_end = min(input_size, rows - first_cadence)
+            if k_start >= k_end:
+                continue
+            cadences = slice(first_cadence + k_start, first_cadence + k_end)
+            scores[cadences] += window_prediction[k_start:k_end] * weights[k_start:k_end]
+            weight_sums[cadences] += weights[k_start:k_end]
+
+    def predict_generator_windows(self, generator, input_size):
+        """
+        Predicts all the windows of a SantoPredictGenerator, one batch at a time.
+
+        Returns
+        -------
+        list of numpy.ndarray
+            Score per cadence of the gap-filled light curve of each generator file.
+        """
+        half_window = input_size // 2
+        weights = self.window_weights(input_size)
+        scores = [np.zeros(len(file["time"])) for file in generator.files]
+        weight_sums = [np.zeros(len(file["time"])) for file in generator.files]
+        for batch_index in range(len(generator)):
+            (fluxes, cadences), _ = generator[batch_index]
+            batch_info = generator.generator_info_df.iloc[batch_index]
+            file_number = int(batch_info["file_number"])
+            rows = len(fluxes)
+            if rows < generator.batch_size:   # a fixed batch shape: each new shape retraces the model (seconds)
+                fluxes = np.pad(fluxes, [(0, generator.batch_size - rows), (0, 0)])
+                cadences = np.pad(cadences, (0, generator.batch_size - rows))
+            window_predictions = np.asarray(self.model.predict_on_batch([fluxes, cadences]))[:rows]
+            centers = generator.files[file_number]["centers"][int(batch_info["row_start"]):int(batch_info["row_end"])]
+            self.accumulate_window_predictions(window_predictions, centers, half_window,
+                                               weights, scores[file_number], weight_sums[file_number])
+        return [file_scores / np.where(file_weight_sums > 0, file_weight_sums, 1)
+                for file_scores, file_weight_sums in zip(scores, weight_sums)]
 
     def predict_folded(self, time: list, flux: list, model_dir: str, batch_size: int = 1024, input_size: int = 2500,
                        zero_epsilon: float = 1e-7, plot_positives=False, tagged_data: bool = False,
@@ -463,6 +493,21 @@ class SANTO(WithLogging):
                     plt.close(fig)
                     plt.clf()
         return local_maxima_indexes
+
+    def evaluate_packed(self, dataset_dir, split='test', threshold=0.5, batch_size=256, output_dir=None):
+        """
+        Scores the windows of ``split`` of a packed set (santo_real_data_generator) with the loaded model and returns
+        the summary of exoml.santo.santo_evaluation (transit recall, false regions, cadence precision and recall,
+        by mission, cadence and duration). The test split is meant to be evaluated once, after the model is chosen.
+        """
+        from exoml.santo.santo_evaluation import evaluate_packed
+        summary, transits, windows = evaluate_packed(self.model, dataset_dir, split, threshold, batch_size)
+        if output_dir is not None:
+            os.makedirs(output_dir, exist_ok=True)
+            summary.to_csv(os.path.join(output_dir, f"evaluation_{split}_summary.csv"), index=False)
+            transits.to_csv(os.path.join(output_dir, f"evaluation_{split}_transits.csv"), index=False)
+            windows.to_csv(os.path.join(output_dir, f"evaluation_{split}_windows.csv"), index=False)
+        return summary
 
     def load_model(self, dir, custom_objects={}, compile=False):
         custom_objects['WarmUpAndLinDecreaseCallback'] = WarmUpAndLinDecreaseCallback
