@@ -20,7 +20,7 @@ without saying so: dearwatson and SHERLOCK load what exoml saves, and old weight
 - **Package:** `exoml` (PyPI), Python >= 3.11, version in `pyproject.toml`, requirements in `requirements.txt` (TensorFlow 2.19,
   `keras<3.16`, keras_nlp, lcbuilder, scikit-learn). `requirements_training.txt` (keras/TF 2.12) and `requirements_preparation.txt`
   are those of the training and preparation containers (`Dockerfile.training`, `Dockerfile.preparation`), not of the package.
-- **Default branch:** `master`. **Remote:** `martindevora/exoml` (private).
+- **Default branch:** `master`. **Remote:** `martindevora/exoml` (public: the MORIARTY model is downloaded anonymously from its release `moriarty-model-1`).
 - **Dependency chain:** `foldedleastsquares` -> `lcbuilder` -> **`exoml`** -> `dearwatson` -> `sherlockpipe`; each one pins the next one
   exactly (exoml pins `lcbuilder==X`; dearwatson pins `exoml==Y`). A change here needs a release of exoml, of dearwatson and of
   SHERLOCK to reach users: see the release orchestration in `/mnt/c/workspace/ph/AGENTS.md`.
