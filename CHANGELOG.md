@@ -4,6 +4,7 @@
 
 ### Dependencies
 
+- `lcbuilder==0.28.2` (with `foldedleastsquares==1.1.15`): same search results, much faster work after the period search.
 - `lcbuilder==0.28.1`: `LcbuilderHelper.correct_epoch` moves Kepler and K2 epochs to BKJD (it used BTJD, 2167 d off), which SHERLOCK uses
   to mask the KOIs and K2 objects of interest. Nothing in exoml calls it.
 
