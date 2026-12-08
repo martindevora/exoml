@@ -87,14 +87,16 @@ def select_event(time, t0, duration_points, cadence_s, known_transits=(), dump_t
     Returns
     -------
     tuple
-        ``(reason, window)``: ``reason`` is ``None`` when the event is kept or one of
-        ``'no_stats'``, ``'known_transit'``, ``'window'``, ``'gaps'`` and
+        ``(reason, window)``: ``reason`` is ``None`` when the event is kept or the first failed rule, in
+        this order: ``'known_transit'``, ``'no_stats'``, ``'window'``, ``'gaps'`` and
         ``'momentum_dump'``; ``window`` is the :func:`event_window` result.
     """
-    if snr is not None and not np.isfinite(snr):
-        return 'no_stats', None
+    # A known transit is named first: its masked cadences often leave too little baseline for the S/N, and the
+    # reason shown to the user must then be the known transit, not the missing S/N (both reject the event).
     if close_to_known_transit(t0, known_transits, tolerance_days) is not None:
         return 'known_transit', None
+    if snr is not None and not np.isfinite(snr):
+        return 'no_stats', None
     window = event_window(time, t0, duration_points, half_window_factor)
     if window is None:
         return 'window', None

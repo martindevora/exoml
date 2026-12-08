@@ -30,7 +30,7 @@ without saying so: dearwatson and SHERLOCK load what exoml saves, and old weight
 | Consumer | Imports | Notes |
 |---|---|---|
 | dearwatson | `exoml.iatson.IATSON_planet`, `exoml.ml.model.base_model.HyperParams` | `Watson.run_iatson`; the weights are downloaded by dearwatson |
-| SHERLOCK | `exoml.santo.SANTO` (single-transit search), `exoml.santo.single_transits` (`search_star`, the calibrated MORIARTY search of one star; `moriarty_model_path`), `exoml.haunter.haunter.Haunter` (`sherlockpipe/haunter.py`, a standalone script that SHERLOCK does not run) | the Haunter script is broken with the weights of the old 10-fold models |
+| SHERLOCK | `exoml.santo.SANTO` (single-transit search), `exoml.santo.single_transits` (`search_star`, the calibrated MORIARTY search of one star; `moriarty_model_path`, `segment_bounds`, `clean_light_curve`, `predict_scores`), `exoml.haunter.haunter.Haunter` (`sherlockpipe/haunter.py`, a standalone script that SHERLOCK does not run) | the Haunter script is broken with the weights of the old 10-fold models |
 
 `test_smoke.py` fails if one of these modules is recorded as broken.
 

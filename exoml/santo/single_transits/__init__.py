@@ -45,5 +45,5 @@ from exoml.santo.single_transits.ephemerides import KnownTransit, close_to_known
 from exoml.santo.single_transits.regions import STATS_COLUMNS, classify_regions, detect_events, score_extent
 from exoml.santo.single_transits.selection import momentum_dump_times, select_event
 from exoml.santo.single_transits.search import EVENT_COLUMNS, MORIARTY_MODEL_SHA256, MORIARTY_MODEL_URL, \
-    PASS_COLUMNS, calibrated_select_event, decide, moriarty_model_path, network_threshold, search_star, \
-    segment_bounds
+    PASS_COLUMNS, calibrated_select_event, clean_light_curve, decide, moriarty_model_path, network_threshold, \
+    predict_scores, search_star, segment_bounds
