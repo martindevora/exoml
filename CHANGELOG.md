@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Dependencies
+
+- `lcbuilder==0.28.1`: `LcbuilderHelper.correct_epoch` moves Kepler and K2 epochs to BKJD (it used BTJD, 2167 d off), which SHERLOCK uses
+  to mask the KOIs and K2 objects of interest. Nothing in exoml calls it.
+
 ### MORIARTY: a known transit is named before a missing S/N
 
 - `select_event` checks the known transits before the S/N: an event on top of a known transit whose masked cadences leave too little
