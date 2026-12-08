@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### MORIARTY: a known transit is named before a missing S/N
+
+- `select_event` checks the known transits before the S/N: an event on top of a known transit whose masked cadences leave too little
+  baseline for the S/N is now rejected as `known_transit` instead of `no_stats` (seen in SHERLOCK on TOI-2079: 6 of 8 events, all
+  transits of planets b and c, labelled `no_stats`). Only the reason changes: both reasons reject the event, so the kept events, the
+  statuses and the candidates are the same (equivalence check rerun on the 6 pilot light curves: identical outputs).
+- `clean_light_curve` and `predict_scores`, which SHERLOCK uses to score the light curve before `search_star`, are exported from
+  `exoml.santo.single_transits`.
+
 ### MORIARTY: the calibrated search of one star
 
 - `exoml.santo.single_transits.search` (exported from `exoml.santo.single_transits`): `search_star`, the chain of the catalogue search

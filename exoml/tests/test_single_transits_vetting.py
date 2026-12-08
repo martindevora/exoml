@@ -140,6 +140,15 @@ def test_select_event_rejects_unmeasured_events_and_momentum_dumps():
     assert select_event(time, time[1500], 30, 120, dump_times=[time[100]], snr=5.0)[0] is None
 
 
+def test_select_event_names_the_known_transit_before_the_missing_snr():
+    # The mask of a known transit can leave too little baseline for the S/N of an event on top of it: the reason
+    # must be the known transit, not the missing S/N.
+    time = np.arange(0, 3000) * CADENCE
+    known = [KnownTransit(epoch=time[1500], period=50.0, duration=0.05, name="planet b")]
+    assert select_event(time, time[1500], 30, 120, known, snr=np.nan)[0] == 'known_transit'
+    assert select_event(time, time[1500] + 5.0, 30, 120, known, snr=np.nan)[0] == 'no_stats'
+
+
 def test_detect_events_finds_the_positive_regions():
     rng = np.random.default_rng(6)
     time = np.arange(0, 3000) * CADENCE
