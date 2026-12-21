@@ -25,7 +25,8 @@ object_id='TIC ...')` runs, on one light curve, the chain of the catalogue searc
 the fine-tuned SANTO, regions, a priori selection, characterization and the calibrated decision (network 0.90 below 1200 s and 0.55 at
 1800 s, S/N_red >= 5, transit shape >= 25.64, the gap and background vetoes). It returns one row per event with network score >= 0.5,
 with a `pass_*` column per mandatory filter and `candidate`. The two shared-time vetoes of the catalogue need many stars and are not
-applied. The model (47 MB) is not in the wheel: `moriarty_model_path` takes an explicit path, the environment variable
+applied. The background is measured within two durations of the mid-time (in the paper, only when the window of the flux fit does not
+fit), so scattered light hours away from an event does not veto it. The model (47 MB) is not in the wheel: `moriarty_model_path` takes an explicit path, the environment variable
 `EXOML_MORIARTY_MODEL`, or downloads the asset of the release `moriarty-model-1` into `~/.exoml/models/moriarty-model-1/` (SHA256
 checked). With `workers > 1` the characterization runs in spawned processes: call it under `if __name__ == '__main__':`.
 

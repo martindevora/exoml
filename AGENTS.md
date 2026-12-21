@@ -59,7 +59,10 @@ constant, a rule or the order of the steps without a decision of the owner and a
 `events.csv` / `candidates.csv` of a catalogue search; the first one, 2026-12-07, is in the pull request that added the module). The
 existing functions it calls (`select_event`, `characterize_event`, `local_transit_statistics`, `SANTO.predict`) are the calibrated
 ones too. The random seed of an event is `event_seed(object_id, t0)`: the same events with another `object_id` get other null and
-period draws. Not applied per star: the shared-time vetoes (decisions 13 and 30). The model is the asset of the release
+period draws. Not applied per star: the shared-time vetoes (decisions 13 and 30). **One deliberate difference from the calibration
+of the paper** (owner's decision, 2026-12-21): the background is always fitted within two durations of the mid-time
+(`vetting.COMPACT_SERIES`), not in the window of the flux fit, so `background_*` and `pass_background` can differ from the `events.csv` of
+the calibration for the events that were fitted in the wide window. The model is the asset of the release
 `moriarty-model-1` (SHA256 in `MORIARTY_MODEL_SHA256`); changing the model is a new tag and a new hash, never a replaced asset. The
 characterization `Pool` (`workers > 1`) is spawned (TensorFlow is loaded in the parent) with one BLAS thread per worker;
 `test_characterization_in_worker_processes_matches_one_process` walks it.
