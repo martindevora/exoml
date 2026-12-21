@@ -18,7 +18,9 @@ It reproduces, for one star, the chain of the catalogue search of the MORIARTY p
    at the lowest threshold.
 6. **Decision** (``stcal.catalog_search.candidates``, decisions 24, 25, 26 and 29): the network threshold of the
    cadence, kept by the selection at that threshold, status ``candidate``, S/N_red >= 5, transit shape >= 25.64, the
-   gap veto (decision 25) and the background veto (decision 26).
+   gap veto (decision 25) and the background veto (decision 26). The background is always fitted within two durations
+   of the mid-time (:data:`vetting.COMPACT_SERIES`); the catalogue search of the paper did so only when the window of
+   the flux fit did not fit.
 
 Not applied (they need many stars observed at the same time, so they do not exist for one star): the shared-time veto
 of decision 13 (at least 4 stars with a region within 0.02 d) and the shared-time excess veto of decision 30. The

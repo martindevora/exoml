@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### MORIARTY: the background is always measured close to the event
+
+- `vet_auxiliary` always fits the background within two durations of the mid-time (`COMPACT_SERIES`). Before, it used the window of the
+  flux fit (8 durations or more) when that window fitted in the data, and two durations otherwise: a scattered-light ramp hours away from
+  a transit bent the wide baseline and gave a background rise where the background was flat, so the background veto of `search_star`
+  removed clean transits (two of TOI-139). The other series and the limits of the veto do not change.
+- On the held-out events of the calibration that reach the veto, the known transits lost go from 0.87 to 0.58 per cent and the injected
+  ones from 8 to 3 of 896; it removes 14 of 16 visually confirmed asteroid events instead of 15.
+- `background_*`, `pass_background` and `candidate` can differ from those of the search of the paper.
+
 ### Dependencies
 
 - `lcbuilder==0.28.2` (with `foldedleastsquares==1.1.15`): same search results, much faster work after the period search.

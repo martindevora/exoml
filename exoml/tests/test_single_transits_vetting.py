@@ -3,6 +3,7 @@ import pandas as pd
 
 from exoml.santo.single_transits.ephemerides import KnownTransit, close_to_known_transit, known_transits_from_tois, \
     known_transits_mask, near_secondary_eclipse
+from exoml.santo.single_transits.fit import fixed_box_amplitude
 from exoml.santo.single_transits.regions import boolean_regions, classify_regions, detect_events, \
     local_transit_statistics, score_extent
 from exoml.santo.single_transits.vetting import vet_auxiliary
@@ -206,11 +207,11 @@ def test_published_planets_use_their_own_tolerance():
     assert close_to_known_transit(t0, toi, tolerance_days=0.1).name == 'TOI'
 
 
-def _background_case(slow_trend, seed=5):
+def _background_case(slow_trend, seed=5, days=12):
     """Flux whose dip is a background bump on top of a slow background trend."""
     rng = np.random.default_rng(seed)
     cadence = 600 / 86400
-    time = np.arange(0, 12, cadence)
+    time = np.arange(0, days, cadence)
     t0, duration, depth = 6.0, 0.25, 2e-3
     # a W-shaped bump inside the transit, which a box cannot follow but the background can
     phase = (time - t0) / duration
@@ -225,6 +226,41 @@ def test_background_fraction_measures_the_dip_made_by_the_background():
     time, flux, fit, auxiliary, cadence = _background_case(slow_trend=1e-3)
     columns, flags = vet_auxiliary(time, flux, fit, auxiliary, cadence, cadence, 0.25, rng=0)
     assert 'background_event' in flags and abs(columns['background_fraction'] - 1) < 0.3
+
+
+def _with_far_ramp(slow_trend=0.0, bump=True):
+    """The background case plus a scattered-light ramp that starts 2.8 durations after the mid-time."""
+    # long enough for the null positions of the wide window
+    time, flux, fit, auxiliary, cadence = _background_case(slow_trend, days=40)
+    background = auxiliary['background_flux'][1]
+    if not bump:
+        background = np.random.default_rng(7).normal(0, 1e-4, len(time))
+    ramp = 0.08 * np.clip(time - fit['t0'] - 2.8 * fit['duration'], 0, 1)
+    return time, flux, {**fit, 'half_width': 8 * fit['duration']}, {'background_flux': (time, background + ramp)}, cadence
+
+
+def test_a_background_ramp_far_from_the_event_is_not_a_rise():
+    time, flux, fit, auxiliary, cadence = _with_far_ramp(bump=False)
+    background = auxiliary['background_flux'][1]
+    # the window of the flux fit takes the ramp for a rise of the size of the dip
+    wide = fixed_box_amplitude(time, background, fit['t0'], fit['duration'], fit['half_width'], cadence)
+    assert wide / fit['depth'] > 0.5
+    columns, flags = vet_auxiliary(time, flux, fit, auxiliary, cadence, cadence, 0.25, rng=0)
+    assert abs(columns['background_fraction']) < 0.1 and 'background_event' not in flags
+    assert columns['background_flux_compact']
+
+
+def test_a_background_bump_is_found_next_to_a_far_ramp():
+    time, flux, fit, auxiliary, cadence = _with_far_ramp()
+    columns, flags = vet_auxiliary(time, flux, fit, auxiliary, cadence, cadence, 0.25, rng=0)
+    assert 'background_event' in flags and abs(columns['background_fraction'] - 1) < 0.3
+
+
+def test_only_the_background_is_always_fitted_in_the_compact_window():
+    time, flux, fit, auxiliary, cadence = _background_case(slow_trend=0.0)
+    auxiliary['motion_x'] = (time, np.random.default_rng(3).normal(0, 1e-3, len(time)))
+    columns, _ = vet_auxiliary(time, flux, fit, auxiliary, cadence, cadence, 0.25, rng=0)
+    assert columns['background_flux_compact'] and not columns['motion_x_compact']
 
 
 def test_auxiliary_series_without_null_windows_are_flagged_untested():

@@ -21,7 +21,10 @@ are fixed by the calibration and applied by :mod:`decision`), plus informative f
    rise over the median flux is the dip that an over-subtracted background makes:
    ``background_fraction`` is that rise over the depth (D4). A regression of the flux on the
    background cannot replace it: a background rise with the shape of the box is collinear
-   with the transit box.
+   with the transit box. The background is always fitted within two durations of the
+   mid-time (:data:`COMPACT_SERIES`), not in the wider window of the flux fit: a
+   scattered-light ramp hours away from the event bends the baseline of a wide window and
+   gives a rise where the background is flat.
 3. Does the pointing make the dip? The flux is fitted again with the pointing as linear
    regressors: ``motion_depth_fraction`` is the fraction of the depth that remains (D5).
 
@@ -45,8 +48,10 @@ AUXILIARY_REGRESSORS = {'centroids_x': ('motion_x', 'motion_y'), 'centroids_y': 
 # series fitted as linear regressors of the flux, to test whether the dip survives them
 FLUX_REGRESSORS = {'motion': ('motion_x', 'motion_y')}
 AUXILIARY_FLAG_NAMES = sorted(set(AUXILIARY_FLAGS.values()) | {'auxiliary_untested'})
-# compact windows for the auxiliary series of long events, whose null windows do not fit
+# half-width, in durations of the event, of the compact window: always for COMPACT_SERIES, and for the other
+# series of long events, whose null windows do not fit
 COMPACT_HALF_WIDTH_DURATIONS = 2.0
+COMPACT_SERIES = ('background_flux',)
 AUXILIARY_COLUMNS = [f"{name}_{suffix}" for name in AUXILIARY_SERIES for suffix in ('shift', 'sigma', 'p', 'compact')] + \
     [f"{name}_decorrelated" for name in AUXILIARY_REGRESSORS] + ['centroid_p', 'background_fraction', 'depth_box_p'] + \
     [f"{column}" for key in FLUX_REGRESSORS
@@ -167,12 +172,13 @@ def vet_auxiliary(time, flux, fit, auxiliary, exposure_days, cadence_days, max_g
                                           regressors=None if regressors is None else regressors[keep],
                                           side=AUXILIARY_SIGNS.get(name, 'both'), scan_step=scan_step,
                                           block_size=block_size)
-        signal = test(fit)
-        compact = False
-        if not np.isfinite(signal['p_value']):
+        compact = name in COMPACT_SERIES
+        if not compact:
+            signal = test(fit)
             # long events: the null windows with the baseline of the whole duration grid do not fit
+            compact = not np.isfinite(signal['p_value'])
+        if compact:
             signal = test({**fit, 'half_width': COMPACT_HALF_WIDTH_DURATIONS * fit['duration']})
-            compact = True
         if not np.isfinite(signal['p_value']) and 'auxiliary_untested' not in flags:
             flags.append('auxiliary_untested')
         columns.update({f"{name}_shift": signal['shift'], f"{name}_sigma": signal['sigma'],
