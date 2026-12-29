@@ -2,7 +2,7 @@ import logging
 import os
 
 import matplotlib.pyplot as plt
-import foldedleastsquares
+import transitleastsquares
 import wotan
 from lcbuilder.helper import LcbuilderHelper
 from numpy.random import default_rng
@@ -264,7 +264,7 @@ class WatsonPlanetModelGenerator(Ete6ModelGenerator):
     def mask_other_signals(self, data_df, transits_mask, time_key='time'):
         if transits_mask is not None:
             for item_mask in transits_mask:
-                mask = foldedleastsquares.transit_mask(data_df[time_key].to_numpy(), item_mask['P'],
+                mask = transitleastsquares.transit_mask(data_df[time_key].to_numpy(), item_mask['P'],
                                                        2 * item_mask['D'] / 60 / 24, item_mask['T0'])
                 data_df = data_df[~mask]
         return data_df

@@ -1,7 +1,7 @@
 import logging
 from abc import abstractmethod
 
-import foldedleastsquares
+import transitleastsquares
 import scipy
 #import timesynth
 from lcbuilder.helper import LcbuilderHelper
@@ -45,7 +45,7 @@ class Ete6ModelGenerator(tf.keras.utils.Sequence):
 
 
     def fold(self, time, period, epoch):
-        return foldedleastsquares.fold(time, period, epoch) if len(time) > 0 else time
+        return transitleastsquares.fold(time, period, epoch) if len(time) > 0 else time
 
     def bin_interp(self, array, new_size):
         result = np.zeros((array.shape[1], new_size))
@@ -294,7 +294,7 @@ class Ete6ModelGenerator(tf.keras.utils.Sequence):
         lc_df['time'] = time
         lc_df['flux'] = flux
         if fold:
-            lc_df['time_folded'] = foldedleastsquares.fold(lc_df['time'].to_numpy(), period, epoch + period / 2)
+            lc_df['time_folded'] = transitleastsquares.fold(lc_df['time'].to_numpy(), period, epoch + period / 2)
             lc_df = lc_df.sort_values(by=['time_folded'], ascending=True)
         else:
             lc_df['time_folded'] = lc_df['time']

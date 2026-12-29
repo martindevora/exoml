@@ -3,7 +3,7 @@ import os
 import sys
 
 import matplotlib.pyplot as plt
-import foldedleastsquares
+import transitleastsquares
 from lcbuilder.helper import LcbuilderHelper
 from numpy.random import default_rng
 from exoml.ete6.ete6_generator import Ete6ModelGenerator

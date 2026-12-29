@@ -4,7 +4,7 @@ import os
 from threading import Thread
 from typing import List
 
-import foldedleastsquares.stats
+import transitleastsquares
 import numpy
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -437,7 +437,7 @@ class SANTO(WithLogging):
             periods = generator.periods
             max_sde_index = np.argmax(spectrum)
             best_period = periods[max_sde_index]
-            phases = foldedleastsquares.core.foldfast(time, best_period)
+            phases = transitleastsquares.core.foldfast(time, best_period)
             sort_index = np.argsort(phases, kind="mergesort")  # 8% faster than Quicksort
             folded_flux = flux[sort_index]
             folded_time = time[sort_index]

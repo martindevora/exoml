@@ -3,7 +3,7 @@ import os
 import random
 
 import matplotlib.pyplot as plt
-import foldedleastsquares
+import transitleastsquares
 from lcbuilder.constants import MISSION_TESS, MISSION_ID_TESS, MISSION_KEPLER
 from lcbuilder.helper import LcbuilderHelper
 from lcbuilder.star.HabitabilityCalculator import HabitabilityCalculator
@@ -246,7 +246,7 @@ class IatsonPlanetModelGenerator(Ete6ModelGenerator):
                               (not (np.isnan(target_tce_plnt_num) & np.isnan(other_tce_plnt_num)) and \
                                target_tce_plnt_num > other_tce_plnt_num)
             if mask_signal:
-                mask = foldedleastsquares.transit_mask(data_df[time_key].to_numpy(), other_signal_row['period'],
+                mask = transitleastsquares.transit_mask(data_df[time_key].to_numpy(), other_signal_row['period'],
                                                        2 * other_signal_row['duration(h)'] / 24,
                                                        other_signal_row['epoch'])
                 data_df = data_df[~mask]

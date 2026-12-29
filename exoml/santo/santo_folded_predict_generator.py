@@ -1,10 +1,9 @@
 import logging
 
-import foldedleastsquares
+import transitleastsquares
 import numpy as np
 import pandas as pd
 import scipy
-from foldedleastsquares import DefaultTransitTemplateGenerator
 from lcbuilder.helper import LcbuilderHelper
 from sklearn.utils import shuffle
 from tensorflow.keras.utils import Sequence
@@ -41,7 +40,7 @@ class SantoFoldedPredictGenerator(Sequence):
         self.shuffle = shuffle
         self.zero_epsilon = zero_epsilon
         self.plot = plot
-        self.periods = np.sort(DefaultTransitTemplateGenerator().period_grid(
+        self.periods = np.sort(transitleastsquares.period_grid(
             R_star=rstar,
             M_star=mstar,
             time_span=np.max(time) - np.min(time),
@@ -66,7 +65,7 @@ class SantoFoldedPredictGenerator(Sequence):
         inputs = np.full((self.batch_size, self.input_size, 1), 0.0)
         for period_index in period_indexes:
             period = self.periods[period_index]
-            phases = foldedleastsquares.core.foldfast(self.time, period)
+            phases = transitleastsquares.core.foldfast(self.time, period)
             sort_index = np.argsort(phases, kind="mergesort")  # 8% faster than Quicksort
             flux = self.flux[sort_index]
             time = self.time[sort_index]
