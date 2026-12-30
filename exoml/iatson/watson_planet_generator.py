@@ -6,6 +6,7 @@ import transitleastsquares
 import wotan
 from lcbuilder.helper import LcbuilderHelper
 from numpy.random import default_rng
+from exoml.iatson.centroids import detrend_centroids
 from exoml.ete6.ete6_generator import Ete6ModelGenerator
 from sklearn.utils import shuffle
 import numpy as np
@@ -338,14 +339,10 @@ class WatsonPlanetModelGenerator(Ete6ModelGenerator):
                                                         low_memory=True)
                     centroids_df = self.mask_other_signals(centroids_df, transits_mask=self.transit_masks, time_key='time')
                     centroids_df = centroids_df.sort_values(by=['time'])
-                    centroids_df['centroids_ra'], _ = LcbuilderHelper.detrend(centroids_df['time'].to_numpy(),
-                                                                                   centroids_df['centroids_ra'].to_numpy(),
-                                                                                   duration * 4,
-                                                                                   check_cadence=True)
-                    centroids_df['centroids_dec'], _ = LcbuilderHelper.detrend(
-                        centroids_df['time'].to_numpy(),
-                        centroids_df['centroids_dec'].to_numpy(), duration * 4,
-                        check_cadence=True)
+                    centroids_df['centroids_ra'] = detrend_centroids(centroids_df['time'].to_numpy(),
+                            centroids_df['centroids_ra'].to_numpy(), duration * 4)
+                    centroids_df['centroids_dec'] = detrend_centroids(centroids_df['time'].to_numpy(),
+                            centroids_df['centroids_dec'].to_numpy(), duration * 4)
                     centroids_df['time'] = self.fold(centroids_df['time'].to_numpy(), period, epoch + period / 2)
                     centroids_df = centroids_df.sort_values(by=['time'])
                     centroids_df = self._prepare_input_centroids(centroids_df)
