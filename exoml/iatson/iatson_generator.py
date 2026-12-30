@@ -1,5 +1,5 @@
 import matplotlib.pyplot as plt
-import foldedleastsquares
+import transitleastsquares
 from numpy.random import default_rng
 from exoml.ete6.ete6_generator import Ete6ModelGenerator
 from exoml.ml.encoding.time_position import value_encode_times
@@ -133,14 +133,14 @@ class IatsonModelGenerator(Ete6ModelGenerator):
             # Global flux
             # Shifting data 1/4 so that main transit and possible occultation don't get cut by the borders
             lc_df_sorted_fold = lc_df.copy()
-            lc_df_sorted_fold['#time'] = foldedleastsquares.fold(time, period, epoch + period / 4)
+            lc_df_sorted_fold['#time'] = transitleastsquares.fold(time, period, epoch + period / 4)
             lc_df_sorted_fold = lc_df_sorted_fold.sort_values(by=['#time'])
             lc_df_sorted_fold = lc_df_sorted_fold.sort_values(by=['#time'])
             global_flux_array[i] = self.bin_by_time(lc_df_sorted_fold.to_numpy(), self.input_sizes[2])
             #self._plot_input(global_flux_array[i], type, "even")
             # Focus flux even
             lc_df_focus = lc_df.copy()
-            lc_df_focus['#time'] = foldedleastsquares.fold(time, period, epoch)
+            lc_df_focus['#time'] = transitleastsquares.fold(time, period, epoch)
             lc_df_focus = lc_df_focus.sort_values(by=['#time'])
             lc_df_focus = lc_df_focus[(lc_df_focus['#time'] > 0.5 - duration_to_period * 2) &
                                       (lc_df_focus['#time'] < 0.5 + duration_to_period * 2)]
@@ -149,7 +149,7 @@ class IatsonModelGenerator(Ete6ModelGenerator):
             # self._plot_input(folded_flux_even_array[i], type, "even")
             # Focus flux odd
             lc_df_focus = lc_df.copy()
-            lc_df_focus['#time'] = foldedleastsquares.fold(time, period, epoch + period / 2)
+            lc_df_focus['#time'] = transitleastsquares.fold(time, period, epoch + period / 2)
             lc_df_focus = lc_df_focus.sort_values(by=['#time'])
             lc_df_focus = lc_df_focus[(lc_df_focus['#time'] > 0.5 - duration_to_period * 3) &
                                       (lc_df_focus['#time'] < 0.5 + duration_to_period * 3)]
@@ -158,28 +158,28 @@ class IatsonModelGenerator(Ete6ModelGenerator):
             # self._plot_input(folded_flux_odd_array[i], type, "odd")
             # Focus flux sub-harmonic even
             lc_df_focus = lc_df.copy()
-            lc_df_focus['#time'] = foldedleastsquares.fold(time, period / 2, epoch)
+            lc_df_focus['#time'] = transitleastsquares.fold(time, period / 2, epoch)
             lc_df_focus = lc_df_focus.sort_values(by=['#time'])
             lc_df_focus = lc_df_focus[(lc_df_focus['#time'] > 0.5 - duration_to_period * 3) &
                                       (lc_df_focus['#time'] < 0.5 + duration_to_period * 3)]
             folded_flux_even_subhar_array[i] = self.bin_by_time(lc_df_focus.to_numpy(), self.input_sizes[5])
             # Focus flux sub-harmonic odd
             lc_df_focus = lc_df.copy()
-            lc_df_focus['#time'] = foldedleastsquares.fold(time, period / 2, epoch + period / 4)
+            lc_df_focus['#time'] = transitleastsquares.fold(time, period / 2, epoch + period / 4)
             lc_df_focus = lc_df_focus.sort_values(by=['#time'])
             lc_df_focus = lc_df_focus[(lc_df_focus['#time'] > 0.5 - duration_to_period * 3) &
                                       (lc_df_focus['#time'] < 0.5 + duration_to_period * 3)]
             folded_flux_odd_subhar_array[i] = self.bin_by_time(lc_df_focus.to_numpy(), self.input_sizes[6])
             # Focus flux harmonic even
             lc_df_focus = lc_df.copy()
-            lc_df_focus['#time'] = foldedleastsquares.fold(time, period * 2, epoch)
+            lc_df_focus['#time'] = transitleastsquares.fold(time, period * 2, epoch)
             lc_df_focus = lc_df_focus.sort_values(by=['#time'])
             lc_df_focus = lc_df_focus[(lc_df_focus['#time'] > 0.5 - duration_to_period * 3) &
                                       (lc_df_focus['#time'] < 0.5 + duration_to_period * 3)]
             folded_flux_even_har_array[i] = self.bin_by_time(lc_df_focus.to_numpy(), self.input_sizes[7])
             # Focus flux harmonic odd
             lc_df_focus = lc_df.copy()
-            lc_df_focus['#time'] = foldedleastsquares.fold(time, period * 2, epoch + period * 3 / 2)
+            lc_df_focus['#time'] = transitleastsquares.fold(time, period * 2, epoch + period * 3 / 2)
             lc_df_focus = lc_df_focus.sort_values(by=['#time'])
             lc_df_focus = lc_df_focus[(lc_df_focus['#time'] > 0.5 - duration_to_period * 3) &
                                       (lc_df_focus['#time'] < 0.5 + duration_to_period * 3)]

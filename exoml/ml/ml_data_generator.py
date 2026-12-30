@@ -1,4 +1,4 @@
-import foldedleastsquares
+import transitleastsquares
 import keras
 import numpy as np
 import pandas as pd
@@ -58,10 +58,10 @@ class LcDataInputGenerator(keras.utils.Sequence):
                 min_time = np.nanmin(lc_data["time"])
                 period = np.random.uniform(size=1, low=0.5, high=20)
                 t0 = np.random.uniform(size=1, low=min_time, high=min_time + period)
-            lc_data["time_folded_period"] = foldedleastsquares.fold(lc_data["time"].to_numpy(), period, T0=t0)
-            lc_data["time_folded_period"] = foldedleastsquares.fold(lc_data["time"].to_numpy(), period, T0=t0)
-            lc_data["time_folded_period"] = foldedleastsquares.fold(lc_data["time"].to_numpy(), period, T0=t0)
-            lc_data["time_folded_period"] = foldedleastsquares.fold(lc_data["time"].to_numpy(), period, T0=t0)
+            lc_data["time_folded_period"] = transitleastsquares.fold(lc_data["time"].to_numpy(), period, T0=t0)
+            lc_data["time_folded_period"] = transitleastsquares.fold(lc_data["time"].to_numpy(), period, T0=t0)
+            lc_data["time_folded_period"] = transitleastsquares.fold(lc_data["time"].to_numpy(), period, T0=t0)
+            lc_data["time_folded_period"] = transitleastsquares.fold(lc_data["time"].to_numpy(), period, T0=t0)
             lc_data = lc_data.sort_values(by=['time'], ascending=True)
             # Discover, visualize, and preprocess data using pandas if needed.
 

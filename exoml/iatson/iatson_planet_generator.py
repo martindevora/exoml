@@ -3,12 +3,13 @@ import os
 import random
 
 import matplotlib.pyplot as plt
-import foldedleastsquares
+import transitleastsquares
 from lcbuilder.constants import MISSION_TESS, MISSION_ID_TESS, MISSION_KEPLER
 from lcbuilder.helper import LcbuilderHelper
 from lcbuilder.star.HabitabilityCalculator import HabitabilityCalculator
 from numpy.random import default_rng
 import astropy.units as u
+from exoml.iatson.centroids import detrend_centroids
 from exoml.ete6.ete6_generator import Ete6ModelGenerator
 from sklearn.utils import shuffle
 import numpy as np
@@ -246,7 +247,7 @@ class IatsonPlanetModelGenerator(Ete6ModelGenerator):
                               (not (np.isnan(target_tce_plnt_num) & np.isnan(other_tce_plnt_num)) and \
                                target_tce_plnt_num > other_tce_plnt_num)
             if mask_signal:
-                mask = foldedleastsquares.transit_mask(data_df[time_key].to_numpy(), other_signal_row['period'],
+                mask = transitleastsquares.transit_mask(data_df[time_key].to_numpy(), other_signal_row['period'],
                                                        2 * other_signal_row['duration(h)'] / 24,
                                                        other_signal_row['epoch'])
                 data_df = data_df[~mask]
@@ -445,14 +446,10 @@ class IatsonPlanetModelGenerator(Ete6ModelGenerator):
                                                     low_memory=True)
                     read_centroids_df = read_centroids_df.sort_values(by=['time'])
                     if len(read_centroids_df) > 0:
-                        read_centroids_df['centroids_ra'], _ = LcbuilderHelper.detrend(
-                            read_centroids_df['time'].to_numpy(),
-                            read_centroids_df['centroids_ra'].to_numpy(), duration * 4,
-                            check_cadence=True)
-                        read_centroids_df['centroids_dec'], _ = LcbuilderHelper.detrend(
-                            read_centroids_df['time'].to_numpy(),
-                            read_centroids_df['centroids_dec'].to_numpy(), duration * 4,
-                            check_cadence=True)
+                        read_centroids_df['centroids_ra'] = detrend_centroids(read_centroids_df['time'].to_numpy(),
+                            read_centroids_df['centroids_ra'].to_numpy(), duration * 4)
+                        read_centroids_df['centroids_dec'] = detrend_centroids(read_centroids_df['time'].to_numpy(),
+                            read_centroids_df['centroids_dec'].to_numpy(), duration * 4)
                         centroids_df = read_centroids_df if centroids_df is None \
                             else pd.concat([centroids_df, read_centroids_df], ignore_index=True)
                 if os.path.exists(og_long_filename):
@@ -466,14 +463,10 @@ class IatsonPlanetModelGenerator(Ete6ModelGenerator):
                                                     low_memory=True)
                     if len(read_centroids_df) > 0:
                         read_centroids_df = read_centroids_df.sort_values(by=['time'])
-                        read_centroids_df['centroids_ra'], _ = LcbuilderHelper.detrend(
-                            read_centroids_df['time'].to_numpy(),
-                            read_centroids_df['centroids_ra'].to_numpy(), duration * 4,
-                            check_cadence=True)
-                        read_centroids_df['centroids_dec'], _ = LcbuilderHelper.detrend(
-                            read_centroids_df['time'].to_numpy(),
-                            read_centroids_df['centroids_dec'].to_numpy(), duration * 4,
-                            check_cadence=True)
+                        read_centroids_df['centroids_ra'] = detrend_centroids(read_centroids_df['time'].to_numpy(),
+                            read_centroids_df['centroids_ra'].to_numpy(), duration * 4)
+                        read_centroids_df['centroids_dec'] = detrend_centroids(read_centroids_df['time'].to_numpy(),
+                            read_centroids_df['centroids_dec'].to_numpy(), duration * 4)
                     centroids_df = read_centroids_df if centroids_df is None \
                         else pd.concat([centroids_df, read_centroids_df], ignore_index=True)
                 if os.path.exists(og_short_filename):

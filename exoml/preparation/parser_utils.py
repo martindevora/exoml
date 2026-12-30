@@ -13,7 +13,7 @@ import shutil
 import lcbuilder.constants
 #import triceratops.triceratops as tr
 import astropy.units as u
-import foldedleastsquares
+import transitleastsquares
 import lightkurve
 import numpy as np
 import wotan
@@ -366,8 +366,8 @@ def prepare_lc_data(file_prefix, object_id, lc_data, transit_duration, transit_p
         lc_df = lc_df.loc[(~lc_df['flux_0'].isna()) & (lc_df['flux_0'] > 0)]
         bootstrap_fap = Watson.compute_bootstrap_fap(lc_df['#time'].to_numpy(), lc_df['flux_0'].to_numpy(), transit_period, transit_duration, star_info, flux_err=None)
         logging.info("Computing metrics for %s", object_id)
-        lc_df['time_folded'] = foldedleastsquares.fold(lc_df['#time'].to_numpy(), transit_period, epoch + transit_period / 2)
-        lc_df['time_folded_sec'] = foldedleastsquares.fold(lc_df['#time'].to_numpy(), transit_period, epoch)
+        lc_df['time_folded'] = transitleastsquares.fold(lc_df['#time'].to_numpy(), transit_period, epoch + transit_period / 2)
+        lc_df['time_folded_sec'] = transitleastsquares.fold(lc_df['#time'].to_numpy(), transit_period, epoch)
         lc_df_it = lc_df[(lc_df['time_folded'] > 0.5 - duration_to_period / 2) & (lc_df['time_folded'] < 0.5 + duration_to_period / 2)]
         lc_df_it = lc_df_it.sort_values(by=['time_folded'])
         lc_df_secit = lc_df[(lc_df['time_folded_sec'] > 0.5 - duration_to_period / 2) & (lc_df['time_folded_sec'] < 0.5 + duration_to_period / 2)]
@@ -576,7 +576,7 @@ def create_triceratops_prob(create_target_input):
                 lc_df = pd.read_csv(lc_long_filename, header=0)
             else:
                 lc_df = pd.concat([lc_df, pd.read_csv(lc_long_filename, header=0)])
-        lc_df['time_folded'] = foldedleastsquares.core.fold(lc_df['#time'].to_numpy(), period, epoch + period / 2)
+        lc_df['time_folded'] = transitleastsquares.core.fold(lc_df['#time'].to_numpy(), period, epoch + period / 2)
         range = 5
         bins = 200
         lc_df = lc_df.sort_values(by=['time_folded'], ascending=True)

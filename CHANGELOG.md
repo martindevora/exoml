@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Breaking
+
+- `lcbuilder` 1.0.0: the transit search package is upstream `transitleastsquares` 2.5.1 instead of the `foldedleastsquares`
+  fork, and `wotan` is 2.1.6. Code here that imported the fork imports `transitleastsquares`; the period grid of SANTO's
+  folded predictions comes from `transitleastsquares.period_grid`.
+- `batman-package` is declared: exoml imports it and only got it through the fork.
+
+### IATSON: centroids do not depend on the `wotan` version
+
+- The centroid offsets are centred on zero, which `wotan.flatten` does not support: with 2.1.6 the network input reached
+  values of 1e5. `exoml.iatson.centroids.detrend_centroids` computes the trend the networks were trained with (the one of
+  `wotan` 1.9, which ignored the negative values of each window), so their input does not change.
+
 ### MORIARTY: the background is always measured close to the event
 
 - `vet_auxiliary` always fits the background within two durations of the mid-time (`COMPACT_SERIES`). Before, it used the window of the

@@ -2,7 +2,7 @@ import logging
 from abc import abstractmethod
 
 import matplotlib.pyplot as plt
-import foldedleastsquares
+import transitleastsquares
 import scipy
 import timesynth
 import wotan

@@ -6,14 +6,14 @@ import shutil
 import sys
 from multiprocessing import Pool
 
-import foldedleastsquares
+import transitleastsquares
 import sklearn
 import wotan
 from sshkeyboard import listen_keyboard, stop_listening
 import keras
 import pandas as pd
 import lightkurve as lk
-import foldedleastsquares as tls
+import transitleastsquares as tls
 import matplotlib.pyplot as plt
 import astropy.units as u
 import requests
