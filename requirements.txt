@@ -4,7 +4,7 @@ keras<3.16
 keras_nlp==0.21.1
 #dearwatson==0.7.15
 batman-package==2.5.3
-lcbuilder==1.0.0
+lcbuilder==1.0.1
 #timesynth @ git+https://github.com/TimeSynth/TimeSynth.git
 ruamel.yaml==0.17.32
 #debugpy
