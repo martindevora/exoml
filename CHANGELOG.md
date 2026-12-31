@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### 1.7.1
+
+- `lcbuilder==1.0.1`: a fix for the errors of masked light curves and a stricter detection of strong periodicities
+  in the automatic detrend. No change in exoml code.
+
 ### Breaking
 
 - `lcbuilder` 1.0.0: the transit search package is upstream `transitleastsquares` 2.5.1 instead of the `foldedleastsquares`
